@@ -20,6 +20,83 @@ from typing import Callable, Optional
 # Windows Native Win32 Tray (ctypes)
 # ============================================================================
 
+def _configure_win32_handles(user32, shell32, kernel32, ctypes, wintypes) -> None:
+    """Declare 64-bit-safe argtypes/restype for Win32 APIs used by tray/notify.
+
+    Without explicit restype/argtypes, Python ctypes defaults to 32-bit c_int
+    which truncates 64-bit HANDLE/HWND/HICON/HMENU values and causes access
+    violations on 64-bit Windows.
+    """
+    kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+
+    user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.DefWindowProcW.restype = wintypes.LPARAM
+    user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+    ]
+    user32.CreateWindowExW.restype = wintypes.HWND
+    user32.DestroyWindow.argtypes = [wintypes.HWND]
+    user32.DestroyWindow.restype = wintypes.BOOL
+    user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+    user32.UnregisterClassW.restype = wintypes.BOOL
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.PostMessageW.restype = wintypes.BOOL
+    user32.PostQuitMessage.argtypes = [ctypes.c_int]
+    user32.PostQuitMessage.restype = None
+    user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+    user32.GetMessageW.restype = wintypes.BOOL
+    user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    user32.TranslateMessage.restype = wintypes.BOOL
+    user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    user32.DispatchMessageW.restype = wintypes.LPARAM
+
+    user32.LoadImageW.argtypes = [
+        wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
+        ctypes.c_int, ctypes.c_int, wintypes.UINT,
+    ]
+    user32.LoadImageW.restype = wintypes.HANDLE
+    user32.LoadIconW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR]
+    user32.LoadIconW.restype = wintypes.HICON
+    user32.DestroyIcon.argtypes = [wintypes.HICON]
+    user32.DestroyIcon.restype = wintypes.BOOL
+    shell32.ExtractIconW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT]
+    shell32.ExtractIconW.restype = wintypes.HICON
+
+    user32.CreatePopupMenu.argtypes = []
+    user32.CreatePopupMenu.restype = wintypes.HMENU
+    user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
+    user32.AppendMenuW.restype = wintypes.BOOL
+    user32.SetMenuDefaultItem.argtypes = [wintypes.HMENU, wintypes.UINT, wintypes.UINT]
+    user32.SetMenuDefaultItem.restype = wintypes.BOOL
+    user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    user32.GetCursorPos.restype = wintypes.BOOL
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+    user32.TrackPopupMenuEx.argtypes = [
+        wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int,
+        wintypes.HWND, ctypes.c_void_p,
+    ]
+    user32.TrackPopupMenuEx.restype = wintypes.BOOL
+    user32.DestroyMenu.argtypes = [wintypes.HMENU]
+    user32.DestroyMenu.restype = wintypes.BOOL
+
+    user32.OpenWindowStationW.argtypes = [wintypes.LPCWSTR, wintypes.BOOL, wintypes.DWORD]
+    user32.OpenWindowStationW.restype = wintypes.HANDLE
+    user32.SetProcessWindowStation.argtypes = [wintypes.HANDLE]
+    user32.SetProcessWindowStation.restype = wintypes.BOOL
+    user32.CloseWindowStation.argtypes = [wintypes.HANDLE]
+    user32.CloseWindowStation.restype = wintypes.BOOL
+    user32.OpenDesktopW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    user32.OpenDesktopW.restype = wintypes.HANDLE
+    user32.SetThreadDesktop.argtypes = [wintypes.HANDLE]
+    user32.SetThreadDesktop.restype = wintypes.BOOL
+    user32.CloseDesktop.argtypes = [wintypes.HANDLE]
+    user32.CloseDesktop.restype = wintypes.BOOL
+
+
 class _Win32Tray:
     def __init__(self, icon_dir: str, on_action: Callable[[str], None]) -> None:
         import ctypes
@@ -111,12 +188,7 @@ class _Win32Tray:
             _anonymous_ = ["version_or_timeout"]
         self._NOTIFYICONDATAW = NOTIFYICONDATAW
 
-        self._user32.CreateWindowExW.argtypes = [
-            wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
-            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-            wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
-        ]
-        self._user32.CreateWindowExW.restype = wintypes.HWND
+        _configure_win32_handles(self._user32, self._shell32, self._kernel32, ctypes, wintypes)
         self._user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
         self._user32.RegisterClassExW.restype = wintypes.ATOM
         self._shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
@@ -176,8 +248,8 @@ class _Win32Tray:
 
         # Fallback to standard Windows application icon
         try:
-            IDI_APPLICATION = 32512
-            h = self._user32.LoadIconW(0, IDI_APPLICATION)
+            IDI_APPLICATION = self._ctypes.cast(32512, self._wintypes.LPCWSTR)
+            h = self._user32.LoadIconW(None, IDI_APPLICATION)
             if h:
                 return h
         except Exception:
@@ -198,18 +270,21 @@ class _Win32Tray:
         WM_RBUTTONUP = 0x0205
         WM_CONTEXTMENU = 0x007B
 
-        if msg == WM_TRAY:
-            if lparam in (WM_LBUTTONUP, WM_LBUTTONDBLCLK):
-                self._on_action("show")
+        try:
+            if msg == WM_TRAY:
+                if lparam in (WM_LBUTTONUP, WM_LBUTTONDBLCLK):
+                    self._on_action("show")
+                    return 0
+                if lparam in (WM_RBUTTONUP, WM_CONTEXTMENU):
+                    self._show_menu()
+                    return 0
+            elif msg == WM_CLOSE:
+                self._user32.DestroyWindow(hwnd)
                 return 0
-            if lparam in (WM_RBUTTONUP, WM_CONTEXTMENU):
-                self._show_menu()
+            elif msg == WM_DESTROY:
+                self._user32.PostQuitMessage(0)
                 return 0
-        elif msg == WM_CLOSE:
-            self._user32.DestroyWindow(hwnd)
-            return 0
-        elif msg == WM_DESTROY:
-            self._user32.PostQuitMessage(0)
+        except Exception:
             return 0
         return self._user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
@@ -257,7 +332,10 @@ class _Win32Tray:
         ctypes = self._ctypes
         wintypes = self._wintypes
 
-        # Attach to Default interactive desktop if possible
+        # Attach this dedicated tray thread to the Default interactive desktop
+        # (never call SetThreadDesktop on the GTK main thread).
+        hwinsta = None
+        h_default = None
         try:
             hwinsta = self._user32.OpenWindowStationW("WinSta0", False, 0x037F)
             if hwinsta:
@@ -267,6 +345,17 @@ class _Win32Tray:
                 self._user32.SetThreadDesktop(h_default)
         except Exception:
             pass
+        finally:
+            try:
+                if h_default:
+                    self._user32.CloseDesktop(h_default)
+            except Exception:
+                pass
+            try:
+                if hwinsta:
+                    self._user32.CloseWindowStation(hwinsta)
+            except Exception:
+                pass
 
         self._wndproc_ptr = self._WNDPROC(self._wndproc)
         hinst = self._kernel32.GetModuleHandleW(None)
@@ -320,6 +409,10 @@ class _Win32Tray:
         if self._nid and self._available:
             self._shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self._nid))
             self._available = False
+        try:
+            self._user32.UnregisterClassW(cls_name, hinst)
+        except Exception:
+            pass
         if self._current_hicon:
             self._user32.DestroyIcon(self._current_hicon)
             self._current_hicon = None
@@ -351,16 +444,6 @@ class _Win32Tray:
         if not self._available or not self._hwnd or not self._nid:
             return False
         try:
-            try:
-                hwinsta = self._user32.OpenWindowStationW("WinSta0", False, 0x037F)
-                if hwinsta:
-                    self._user32.SetProcessWindowStation(hwinsta)
-                hdesk = self._user32.OpenDesktopW("Default", 0, False, 0x01FF)
-                if hdesk:
-                    self._user32.SetThreadDesktop(hdesk)
-            except Exception:
-                pass
-
             NIF_INFO = 0x00000010
             NIIF_INFO = 0x00000001
             NIIF_WARNING = 0x00000002
@@ -395,134 +478,146 @@ def win32_standalone_notify(title: str, message: str, level: str = "info") -> bo
     """Show a Windows desktop toast/balloon notification without requiring an active tray object."""
     if sys.platform != "win32":
         return False
-    try:
-        import ctypes
-        from ctypes import wintypes
-        import time
 
-        user32 = ctypes.windll.user32
-        shell32 = ctypes.windll.shell32
-        kernel32 = ctypes.windll.kernel32
-
+    def _run_notify() -> None:
         try:
-            hwinsta = user32.OpenWindowStationW("WinSta0", False, 0x037F)
-            if hwinsta:
-                user32.SetProcessWindowStation(hwinsta)
-            hdesk = user32.OpenDesktopW("Default", 0, False, 0x01FF)
-            if hdesk:
-                user32.SetThreadDesktop(hdesk)
-        except Exception:
-            pass
+            import ctypes
+            from ctypes import wintypes
+            import time
 
-        user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-        user32.DefWindowProcW.restype = wintypes.LPARAM
-        WNDPROC = ctypes.WINFUNCTYPE(wintypes.LPARAM, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
-        def wndproc(hwnd, msg, wparam, lparam):
-            return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
-        wndproc_ptr = WNDPROC(wndproc)
+            user32 = ctypes.windll.user32
+            shell32 = ctypes.windll.shell32
+            kernel32 = ctypes.windll.kernel32
+            _configure_win32_handles(user32, shell32, kernel32, ctypes, wintypes)
 
-        class WNDCLASSEXW(ctypes.Structure):
-            _fields_ = [
-                ("cbSize", wintypes.UINT),
-                ("style", wintypes.UINT),
-                ("lpfnWndProc", WNDPROC),
-                ("cbClsExtra", ctypes.c_int),
-                ("cbWndExtra", ctypes.c_int),
-                ("hInstance", wintypes.HINSTANCE),
-                ("hIcon", wintypes.HICON),
-                ("hCursor", wintypes.HCURSOR),
-                ("hbrBackground", wintypes.HBRUSH),
-                ("lpszMenuName", wintypes.LPCWSTR),
-                ("lpszClassName", wintypes.LPCWSTR),
-                ("hIconSm", wintypes.HICON),
+            WNDPROC = ctypes.WINFUNCTYPE(wintypes.LPARAM, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+            def wndproc(hwnd, msg, wparam, lparam):
+                return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+            wndproc_ptr = WNDPROC(wndproc)
+
+            class WNDCLASSEXW(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", wintypes.UINT),
+                    ("style", wintypes.UINT),
+                    ("lpfnWndProc", WNDPROC),
+                    ("cbClsExtra", ctypes.c_int),
+                    ("cbWndExtra", ctypes.c_int),
+                    ("hInstance", wintypes.HINSTANCE),
+                    ("hIcon", wintypes.HICON),
+                    ("hCursor", wintypes.HCURSOR),
+                    ("hbrBackground", wintypes.HBRUSH),
+                    ("lpszMenuName", wintypes.LPCWSTR),
+                    ("lpszClassName", wintypes.LPCWSTR),
+                    ("hIconSm", wintypes.HICON),
+                ]
+
+            user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
+            user32.RegisterClassExW.restype = wintypes.ATOM
+
+            cls_name = f"VpnGateNotifyCls_{os.getpid()}_{time.time_ns()}"
+            hinst = kernel32.GetModuleHandleW(None)
+            wcex = WNDCLASSEXW()
+            wcex.cbSize = ctypes.sizeof(WNDCLASSEXW)
+            wcex.lpfnWndProc = wndproc_ptr
+            wcex.hInstance = hinst
+            wcex.lpszClassName = cls_name
+            if not user32.RegisterClassExW(ctypes.byref(wcex)):
+                return
+
+            hwnd = user32.CreateWindowExW(0, cls_name, "VpnGateNotify", 0, 0, 0, 0, 0, None, None, hinst, None)
+            if not hwnd:
+                user32.UnregisterClassW(cls_name, hinst)
+                return
+
+            class VERSION_OR_TIMEOUT(ctypes.Union):
+                _fields_ = [("uTimeout", wintypes.UINT), ("uVersion", wintypes.UINT)]
+
+            class GUID(ctypes.Structure):
+                _fields_ = [("Data1", wintypes.ULONG), ("Data2", wintypes.WORD), ("Data3", wintypes.WORD), ("Data4", wintypes.BYTE * 8)]
+
+            class NOTIFYICONDATAW(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", wintypes.DWORD),
+                    ("hWnd", wintypes.HWND),
+                    ("uID", wintypes.UINT),
+                    ("uFlags", wintypes.UINT),
+                    ("uCallbackMessage", wintypes.UINT),
+                    ("hIcon", wintypes.HICON),
+                    ("szTip", wintypes.WCHAR * 128),
+                    ("dwState", wintypes.DWORD),
+                    ("dwStateMask", wintypes.DWORD),
+                    ("szInfo", wintypes.WCHAR * 256),
+                    ("version_or_timeout", VERSION_OR_TIMEOUT),
+                    ("szInfoTitle", wintypes.WCHAR * 64),
+                    ("dwInfoFlags", wintypes.DWORD),
+                    ("guidItem", GUID),
+                    ("hBalloonIcon", wintypes.HICON),
+                ]
+                _anonymous_ = ["version_or_timeout"]
+
+            shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
+            shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+
+            icon_candidates = [
+                os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "icons", "vpngate.ico"),
+                os.path.join(os.path.dirname(sys.executable), "icons", "vpngate.ico") if getattr(sys, "frozen", False) else "",
+                os.path.join(os.path.dirname(sys.executable), "_internal", "icons", "vpngate.ico") if getattr(sys, "frozen", False) else "",
             ]
+            hicon = None
+            owns_hicon = False
+            for p in icon_candidates:
+                if p and os.path.isfile(p):
+                    hicon = user32.LoadImageW(None, os.path.abspath(p), 1, 0, 0, 0x0010 | 0x0040)
+                    if hicon:
+                        owns_hicon = True
+                        break
+            if not hicon and getattr(sys, "frozen", False) and sys.executable:
+                h = shell32.ExtractIconW(hinst, sys.executable, 0)
+                if h and int(h) > 1:
+                    hicon = h
+                    owns_hicon = True
+            if not hicon:
+                hicon = user32.LoadIconW(None, ctypes.cast(32512, wintypes.LPCWSTR))
 
-        cls_name = f"VpnGateNotifyCls_{os.getpid()}_{time.time_ns()}"
-        hinst = kernel32.GetModuleHandleW(None)
-        wcex = WNDCLASSEXW()
-        wcex.cbSize = ctypes.sizeof(WNDCLASSEXW)
-        wcex.lpfnWndProc = wndproc_ptr
-        wcex.hInstance = hinst
-        wcex.lpszClassName = cls_name
-        user32.RegisterClassExW(ctypes.byref(wcex))
+            flag = 0x00000002 if level in ("warning", "error", "alarm") else 0x00000001
+            nid = NOTIFYICONDATAW()
+            nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+            nid.hWnd = hwnd
+            nid.uID = 1
+            nid.uFlags = 1 | 2 | 4 | 0x00000010
+            nid.uCallbackMessage = 0x0400 + 20
+            nid.hIcon = hicon
+            nid.szTip = "VPN Gate Client"
+            nid.szInfoTitle = title[:63]
+            nid.szInfo = message[:255]
+            nid.dwInfoFlags = flag
 
-        hwnd = user32.CreateWindowExW(0, cls_name, "VpnGateNotify", 0, 0, 0, 0, 0, None, None, hinst, None)
-        if not hwnd:
-            return False
-
-        class VERSION_OR_TIMEOUT(ctypes.Union):
-            _fields_ = [("uTimeout", wintypes.UINT), ("uVersion", wintypes.UINT)]
-        class GUID(ctypes.Structure):
-            _fields_ = [("Data1", wintypes.ULONG), ("Data2", wintypes.WORD), ("Data3", wintypes.WORD), ("Data4", wintypes.BYTE * 8)]
-        class NOTIFYICONDATAW(ctypes.Structure):
-            _fields_ = [
-                ("cbSize", wintypes.DWORD),
-                ("hWnd", wintypes.HWND),
-                ("uID", wintypes.UINT),
-                ("uFlags", wintypes.UINT),
-                ("uCallbackMessage", wintypes.UINT),
-                ("hIcon", wintypes.HICON),
-                ("szTip", wintypes.WCHAR * 128),
-                ("dwState", wintypes.DWORD),
-                ("dwStateMask", wintypes.DWORD),
-                ("szInfo", wintypes.WCHAR * 256),
-                ("version_or_timeout", VERSION_OR_TIMEOUT),
-                ("szInfoTitle", wintypes.WCHAR * 64),
-                ("dwInfoFlags", wintypes.DWORD),
-                ("guidItem", GUID),
-                ("hBalloonIcon", wintypes.HICON),
-            ]
-            _anonymous_ = ["version_or_timeout"]
-
-        shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
-        shell32.Shell_NotifyIconW.restype = wintypes.BOOL
-
-        icon_candidates = [
-            os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "icons", "vpngate.ico"),
-            os.path.join(os.path.dirname(sys.executable), "icons", "vpngate.ico") if getattr(sys, "frozen", False) else "",
-            os.path.join(os.path.dirname(sys.executable), "_internal", "icons", "vpngate.ico") if getattr(sys, "frozen", False) else "",
-        ]
-        hicon = None
-        for p in icon_candidates:
-            if p and os.path.isfile(p):
-                hicon = user32.LoadImageW(None, os.path.abspath(p), 1, 0, 0, 0x0010 | 0x0040)
-                if hicon:
-                    break
-        if not hicon and getattr(sys, "frozen", False) and sys.executable:
-            hicon = shell32.ExtractIconW(hinst, sys.executable, 0)
-        if not hicon or int(hicon) <= 1:
-            hicon = user32.LoadIconW(0, 32512)
-
-        flag = 0x00000002 if level in ("warning", "error", "alarm") else 0x00000001
-        nid = NOTIFYICONDATAW()
-        nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
-        nid.hWnd = hwnd
-        nid.uID = 1
-        nid.uFlags = 1 | 2 | 4 | 0x00000010
-        nid.uCallbackMessage = 0x0400 + 20
-        nid.hIcon = hicon
-        nid.szTip = "VPN Gate Client"
-        nid.szInfoTitle = title[:63]
-        nid.szInfo = message[:255]
-        nid.dwInfoFlags = flag
-
-        ret = shell32.Shell_NotifyIconW(0, ctypes.byref(nid))
-
-        def cleanup():
+            shell32.Shell_NotifyIconW(0, ctypes.byref(nid))
             time.sleep(4)
             try:
                 shell32.Shell_NotifyIconW(2, ctypes.byref(nid))
+            except Exception:
+                pass
+            try:
                 user32.DestroyWindow(hwnd)
-                _ = wndproc_ptr
-                if hicon and int(hicon) > 1:
+            except Exception:
+                pass
+            try:
+                user32.UnregisterClassW(cls_name, hinst)
+            except Exception:
+                pass
+            try:
+                if owns_hicon and hicon:
                     user32.DestroyIcon(hicon)
             except Exception:
                 pass
+        except Exception:
+            pass
 
-        threading.Thread(target=cleanup, daemon=True).start()
-        return bool(ret)
-    except Exception:
-        return False
+    threading.Thread(target=_run_notify, daemon=True).start()
+    return True
 
 
 # ============================================================================

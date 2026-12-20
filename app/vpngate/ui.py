@@ -12,9 +12,11 @@ is used unchanged.
 """
 from __future__ import annotations
 
+import collections
 import faulthandler
 import json
 import os
+import platform
 import re
 import socket
 import subprocess
@@ -321,37 +323,221 @@ def save_settings(settings: dict) -> None:
         pass
 
 
-def _install_crash_capture() -> None:
-    """Capture native and Python level crashes into state/gui_crash.log.
+_CRASH_LOG_HANDLE = None
+_CRASH_LOCK = threading.Lock()
+_CRASH_BREADCRUMBS: collections.deque[str] = collections.deque(maxlen=80)
+_CRASH_REPORTS_DIR = os.path.join(STATE_DIR, "crash_reports")
+_CRASH_LOG_PATH = os.path.join(STATE_DIR, "gui_crash.log")
+_LAST_CRASH_REPORT_PATH = ""
+_CRASH_HOOKS_INSTALLED = False
 
-    GNOME hides the stderr of a GUI process, so a segfault (which has
-    happened inside Pango) or an unhandled exception would otherwise
-    vanish; faulthandler captures the C level, sys.excepthook the Python
-    level.
-    """
+
+def record_crash_breadcrumb(message: str) -> None:
+    """Record a recent high-level action/event for inclusion in crash reports."""
     try:
-        crash_log = open(os.path.join(STATE_DIR, "gui_crash.log"), "a",
-                         buffering=1, encoding="utf-8", errors="replace")
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        thread_name = threading.current_thread().name
+        text = str(message).strip().replace("\r", " ").replace("\n", " | ")
+        if len(text) > 300:
+            text = text[:297] + "..."
+        with _CRASH_LOCK:
+            _CRASH_BREADCRUMBS.append(f"[{ts}] [{thread_name}] {text}")
+    except Exception:                                  # noqa: BLE001
+        pass
+
+
+def _format_crash_header(kind_label: str, thread_name: str = "") -> str:
+    lines = [
+        "=" * 72,
+        f"VPN Gate Client Crash Report ({kind_label})",
+        f"Timestamp : {time.strftime('%Y-%m-%d %H:%M:%S %z')}",
+        f"Version   : {VERSION}",
+        f"Platform  : {sys.platform} / {platform.platform()}",
+        f"Python    : {sys.version.splitlines()[0]}",
+        f"Frozen    : {bool(getattr(sys, 'frozen', False))}",
+        f"Renderer  : {os.environ.get('GSK_RENDERER', 'default')}",
+        f"PID       : {os.getpid()}",
+    ]
+    if thread_name:
+        lines.append(f"Thread    : {thread_name}")
+    lines.append("=" * 72)
+    return "\n".join(lines) + "\n"
+
+
+def _write_crash_report(kind_label: str, exc_type, exc_value, exc_tb,
+                        thread_name: str = "", extra: str = "") -> str:
+    """Write a detailed crash report to gui_crash.log and state/crash_reports/."""
+    global _LAST_CRASH_REPORT_PATH
+    try:
+        tb_text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+    except Exception as fmt_exc:                        # noqa: BLE001
+        tb_text = f"<failed to format traceback: {fmt_exc}>\n{exc_type}: {exc_value}\n"
+
+    with _CRASH_LOCK:
+        crumbs = list(_CRASH_BREADCRUMBS)
+
+    parts = [_format_crash_header(kind_label, thread_name=thread_name)]
+    if extra:
+        parts.append(f"Details   : {extra}\n")
+    parts.append("\n--- Traceback ---\n")
+    parts.append(tb_text)
+    if crumbs:
+        parts.append("\n--- Recent Activity (breadcrumbs) ---\n")
+        parts.append("\n".join(crumbs) + "\n")
+    report_text = "".join(parts)
+
+    report_path = ""
+    try:
+        os.makedirs(_CRASH_REPORTS_DIR, exist_ok=True)
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        report_path = os.path.join(_CRASH_REPORTS_DIR, f"crash_{stamp}_{os.getpid()}.txt")
+        with open(report_path, "w", encoding="utf-8", errors="replace") as handle:
+            handle.write(report_text)
+            handle.flush()
+        _LAST_CRASH_REPORT_PATH = report_path
     except OSError:
+        report_path = ""
+
+    try:
+        with _CRASH_LOCK:
+            if _CRASH_LOG_HANDLE is not None and not _CRASH_LOG_HANDLE.closed:
+                _CRASH_LOG_HANDLE.write("\n" + report_text)
+                if report_path:
+                    _CRASH_LOG_HANDLE.write(f"Saved report: {report_path}\n")
+                _CRASH_LOG_HANDLE.flush()
+            else:
+                with open(_CRASH_LOG_PATH, "a", encoding="utf-8", errors="replace") as handle:
+                    handle.write("\n" + report_text)
+                    if report_path:
+                        handle.write(f"Saved report: {report_path}\n")
+                    handle.flush()
+    except OSError:
+        pass
+    return report_path
+
+
+def _latest_crash_report_path() -> str:
+    """Return the path to the most recent saved crash report, if any."""
+    try:
+        if os.path.isdir(_CRASH_REPORTS_DIR):
+            files = [
+                os.path.join(_CRASH_REPORTS_DIR, name)
+                for name in os.listdir(_CRASH_REPORTS_DIR)
+                if name.startswith("crash_") and name.endswith(".txt")
+            ]
+            if files:
+                return max(files, key=os.path.getmtime)
+    except OSError:
+        pass
+    return ""
+
+
+def _install_crash_capture() -> None:
+    """Capture native and Python crashes into state/gui_crash.log and crash_reports/.
+
+    Captures:
+    - Native C-level faults across all threads via ``faulthandler`` (e.g.
+      SIGSEGV/access violation in GTK/Pango/Cairo/ctypes).
+    - Unhandled main-thread exceptions via ``sys.excepthook``.
+    - Unhandled background-thread exceptions via ``threading.excepthook``.
+    - Unraisable exceptions in destructors/ctypes callbacks via ``sys.unraisablehook``.
+    """
+    global _CRASH_LOG_HANDLE, _CRASH_HOOKS_INSTALLED
+    if _CRASH_HOOKS_INSTALLED:
         return
     try:
-        faulthandler.enable(file=crash_log)
-    except (AttributeError, OSError):
-        pass
-    previous = sys.excepthook
+        os.makedirs(STATE_DIR, exist_ok=True)
+        os.makedirs(_CRASH_REPORTS_DIR, exist_ok=True)
+        crash_log = open(_CRASH_LOG_PATH, "a",
+                         buffering=1, encoding="utf-8", errors="replace")
+        _CRASH_LOG_HANDLE = crash_log
+        crash_log.write(
+            f"\n=== session start {time.strftime('%Y-%m-%d %H:%M:%S %z')} "
+            f"v{VERSION} pid={os.getpid()} platform={sys.platform} "
+            f"frozen={bool(getattr(sys, 'frozen', False))} "
+            f"renderer={os.environ.get('GSK_RENDERER', 'default')} ===\n"
+        )
+        crash_log.flush()
+    except OSError:
+        return
 
-    def _hook(kind, value, tb) -> None:                # noqa: ANN001
+    try:
+        faulthandler.enable(file=crash_log, all_threads=True)
+    except (AttributeError, OSError, ValueError):
+        pass
+
+    previous_sys = sys.excepthook
+
+    def _sys_hook(kind, value, tb) -> None:            # noqa: ANN001
         try:
-            crash_log.write(f"\n=== unhandled {kind.__name__} ===\n")
-            traceback.print_exception(kind, value, tb, file=crash_log)
-            traceback.print_exception(kind, value, tb)
-            crash_log.flush()
+            _write_crash_report(
+                f"unhandled {kind.__name__}",
+                kind, value, tb,
+                thread_name=threading.current_thread().name,
+            )
+            if sys.stderr is not None:
+                traceback.print_exception(kind, value, tb, file=sys.stderr)
         except Exception:                              # noqa: BLE001
             pass
-        if previous is not None:
-            previous(kind, value, tb)
+        if previous_sys is not None:
+            try:
+                previous_sys(kind, value, tb)
+            except Exception:                          # noqa: BLE001
+                pass
 
-    sys.excepthook = _hook
+    sys.excepthook = _sys_hook
+
+    if hasattr(threading, "excepthook"):
+        previous_thread = threading.excepthook
+
+        def _thread_hook(args) -> None:                # noqa: ANN001
+            try:
+                tname = args.thread.name if getattr(args, "thread", None) else "unknown"
+                exc_name = args.exc_type.__name__ if getattr(args, "exc_type", None) else "Exception"
+                _write_crash_report(
+                    f"unhandled thread {exc_name}",
+                    args.exc_type, args.exc_value, args.exc_traceback,
+                    thread_name=tname,
+                )
+                if sys.stderr is not None:
+                    traceback.print_exception(
+                        args.exc_type, args.exc_value, args.exc_traceback, file=sys.stderr
+                    )
+            except Exception:                          # noqa: BLE001
+                pass
+            if previous_thread is not None:
+                try:
+                    previous_thread(args)
+                except Exception:                      # noqa: BLE001
+                    pass
+
+        threading.excepthook = _thread_hook
+
+    if hasattr(sys, "unraisablehook"):
+        previous_unraisable = sys.unraisablehook
+
+        def _unraisable_hook(unraisable) -> None:      # noqa: ANN001
+            try:
+                exc_name = unraisable.exc_type.__name__ if getattr(unraisable, "exc_type", None) else "Exception"
+                extra = f"{getattr(unraisable, 'err_msg', '')} obj={getattr(unraisable, 'object', None)!r}"
+                _write_crash_report(
+                    f"unraisable {exc_name}",
+                    unraisable.exc_type, unraisable.exc_value, unraisable.exc_traceback,
+                    thread_name=threading.current_thread().name,
+                    extra=extra,
+                )
+            except Exception:                          # noqa: BLE001
+                pass
+            if previous_unraisable is not None:
+                try:
+                    previous_unraisable(unraisable)
+                except Exception:                      # noqa: BLE001
+                    pass
+
+        sys.unraisablehook = _unraisable_hook
+
+    _CRASH_HOOKS_INSTALLED = True
+    record_crash_breadcrumb(f"crash capture initialized (v{VERSION})")
 
 
 def _server_from_dict(item: dict) -> VpnServer:
@@ -715,6 +901,12 @@ class VpnGateWindow(Adw.ApplicationWindow):
         GLib.timeout_add_seconds(1, self._tick)
         GLib.timeout_add_seconds(4, self._check_update_startup)
         GLib.idle_add(self._load_cached)
+        latest_crash = _latest_crash_report_path()
+        if latest_crash:
+            GLib.idle_add(
+                self._append_log,
+                _("[crash] Previous crash report found: {path}").format(path=latest_crash),
+            )
 
     # ==================================================================
     # Widget tree
@@ -1963,6 +2155,9 @@ class VpnGateWindow(Adw.ApplicationWindow):
         retries = int(self.settings.get("connect_retries", DEFAULT_CONNECT_RETRIES))
         if self.worker is not None and self.worker.poll() is None:
             self._client_attempt_id = getattr(self, "_client_attempt_id", 0) + 1
+            record_crash_breadcrumb(
+                f"connect start: host={server.hostname or server.ip} proto={protocol.value} aid={self._client_attempt_id}"
+            )
             self._send({"cmd": "connect", "protocol": protocol.value,
                         "server": server.to_dict(),
                         "attempt_id": self._client_attempt_id,
@@ -1973,6 +2168,9 @@ class VpnGateWindow(Adw.ApplicationWindow):
                                 proto=protocol_name(protocol.value)))
             return
         self._pending = (server, protocol)
+        record_crash_breadcrumb(
+            f"connect pending auth: host={server.hostname or server.ip} proto={protocol.value}"
+        )
         self._start_authorization()
 
     def _abort_connect(self) -> None:
@@ -2181,15 +2379,19 @@ class VpnGateWindow(Adw.ApplicationWindow):
             return False
         self.worker = proc
         self.worker_method = method
+        record_crash_breadcrumb(f"worker started: method={method} pid={getattr(proc, 'pid', '?')}")
         self._append_log(_("Helper ready (privileges via {method})")
                          .format(method=method))
-        threading.Thread(target=self._read_worker, daemon=True).start()
-        threading.Thread(target=self._read_worker_stderr, daemon=True).start()
+        threading.Thread(target=self._read_worker, args=(proc,), daemon=True).start()
+        threading.Thread(target=self._read_worker_stderr, args=(proc,), daemon=True).start()
         return False
 
-    def _read_worker(self) -> None:
-        assert self.worker is not None
-        stream = self.worker.stdout
+    def _read_worker(self, proc=None) -> None:          # noqa: ANN001
+        if proc is None:
+            proc = self.worker
+        if proc is None:
+            return
+        stream = proc.stdout
         if stream is None:
             return
         for line in stream:
@@ -2203,9 +2405,12 @@ class VpnGateWindow(Adw.ApplicationWindow):
             GLib.idle_add(self._dispatch_event, event)
         GLib.idle_add(self._worker_gone)
 
-    def _read_worker_stderr(self) -> None:
-        assert self.worker is not None
-        stream = self.worker.stderr
+    def _read_worker_stderr(self, proc=None) -> None:   # noqa: ANN001
+        if proc is None:
+            proc = self.worker
+        if proc is None:
+            return
+        stream = proc.stderr
         if stream is None:
             return
         for line in stream:
@@ -2229,6 +2434,7 @@ class VpnGateWindow(Adw.ApplicationWindow):
                 GLib.idle_add(self._append_log, f"[helper] {line}")
 
     def _worker_gone(self) -> bool:
+        record_crash_breadcrumb(f"worker gone: prev_state={self.state}")
         self._spawning_worker = False
         was_connected = getattr(self, "_notified_connected", False) or (self.state == "connected")
         self._notified_connected = False
@@ -2349,6 +2555,7 @@ class VpnGateWindow(Adw.ApplicationWindow):
 
     def _handle_state(self, event: dict) -> None:
         state = event.get("state")
+        record_crash_breadcrumb(f"worker state event: {state} (ui_state={getattr(self, 'state', '?')})")
         if state == "connecting":
             if self._aborting:
                 return                       # stop in flight; keep "Stopping …"
@@ -2380,7 +2587,7 @@ class VpnGateWindow(Adw.ApplicationWindow):
             if not getattr(self, "_notified_connected", False):
                 self._notified_connected = True
                 server_name = info.get("server") or (self.selected.hostname if self.selected else "VPN Gate relay")
-                country = info.get("country") or (self.selected.country_long if self.selected else "")
+                country = info.get("country") or (self.selected.country if self.selected else "")
                 proto = str(info.get("protocol") or "").upper()
                 if country and proto:
                     msg = _("Connected to {country} ({server}) via {proto}. Your internet traffic is encrypted.").format(
@@ -3660,6 +3867,7 @@ class VpnGateWindow(Adw.ApplicationWindow):
 
     def notify_system(self, title: str, message: str, level: str = "info") -> None:
         """Deliver an operating system desktop notification to alarm/inform the user."""
+        record_crash_breadcrumb(f"notify_system: level={level} title={title}")
         if not bool(self.settings.get("notifications", True)):
             return
 
