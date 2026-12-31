@@ -1,39 +1,39 @@
 {
-  "tag_name": "v1.0.35",
-  "name": "VPN Gate Client v1.0.35",
-  "body": "**Full Changelog**: https://github.com/Badgertronics/vpngate-client/compare/v1.0.34...v1.0.35",
-  "html_url": "https://github.com/Badgertronics/vpngate-client/releases/tag/v1.0.35",
-  "published_at": "2026-12-20T21:43:39Z",
+  "tag_name": "v1.0.36",
+  "name": "VPN Gate Client v1.0.36",
+  "body": "**Full Changelog**: https://github.com/Badgertronics/vpngate-client/compare/v1.0.35...v1.0.36",
+  "html_url": "https://github.com/Badgertronics/vpngate-client/releases/tag/v1.0.36",
+  "published_at": "2026-12-31T09:45:40Z",
   "assets": [
     {
       "name": "SHA256SUMS.txt",
-      "browser_download_url": "https://github.com/Badgertronics/vpngate-client/releases/download/v1.0.35/SHA256SUMS.txt",
+      "browser_download_url": "https://github.com/Badgertronics/vpngate-client/releases/download/v1.0.36/SHA256SUMS.txt",
       "size": 521
     },
     {
-      "name": "vpngate-client-v1.0.35-linux-arm64.tar.gz",
-      "browser_download_url": "https://github.com/Badgertronics/vpngate-client/releases/download/v1.0.35/vpngate-client-v1.0.35-linux-arm64.tar.gz",
-      "size": 56329553
+      "name": "vpngate-client-v1.0.36-linux-arm64.tar.gz",
+      "browser_download_url": "https://github.com/Badgertronics/vpngate-client/releases/download/v1.0.36/vpngate-client-v1.0.36-linux-arm64.tar.gz",
+      "size": 56320016
     },
     {
-      "name": "vpngate-client-v1.0.35-linux-x86_64.tar.gz",
-      "browser_download_url": "https://github.com/Badgertronics/vpngate-client/releases/download/v1.0.35/vpngate-client-v1.0.35-linux-x86_64.tar.gz",
-      "size": 54664596
+      "name": "vpngate-client-v1.0.36-linux-x86_64.tar.gz",
+      "browser_download_url": "https://github.com/Badgertronics/vpngate-client/releases/download/v1.0.36/vpngate-client-v1.0.36-linux-x86_64.tar.gz",
+      "size": 54652700
     },
     {
-      "name": "vpngate-client-v1.0.35-windows-x86_64.zip",
-      "browser_download_url": "https://github.com/Badgertronics/vpngate-client/releases/download/v1.0.35/vpngate-client-v1.0.35-windows-x86_64.zip",
-      "size": 56284260
+      "name": "vpngate-client-v1.0.36-windows-x86_64.zip",
+      "browser_download_url": "https://github.com/Badgertronics/vpngate-client/releases/download/v1.0.36/vpngate-client-v1.0.36-windows-x86_64.zip",
+      "size": 56281563
     },
     {
-      "name": "vpngate-client_1.0.35_amd64.deb",
-      "browser_download_url": "https://github.com/Badgertronics/vpngate-client/releases/download/v1.0.35/vpngate-client_1.0.35_amd64.deb",
-      "size": 41036678
+      "name": "vpngate-client_1.0.36_amd64.deb",
+      "browser_download_url": "https://github.com/Badgertronics/vpngate-client/releases/download/v1.0.36/vpngate-client_1.0.36_amd64.deb",
+      "size": 41050204
     },
     {
-      "name": "vpngate-client_1.0.35_arm64.deb",
-      "browser_download_url": "https://github.com/Badgertronics/vpngate-client/releases/download/v1.0.35/vpngate-client_1.0.35_arm64.deb",
-      "size": 42244320
+      "name": "vpngate-client_1.0.36_arm64.deb",
+      "browser_download_url": "https://github.com/Badgertronics/vpngate-client/releases/download/v1.0.36/vpngate-client_1.0.36_arm64.deb",
+      "size": 42256122
     }
   ]
 }
