@@ -62,7 +62,7 @@ from .widgets import (SpeedBar, StatusRing, Segmented, apply_theme_css,
 APP_ID = "com.vpngate.client"
 APP_LOG = "VPN Gate Client"
 _QUICK_COUNTRIES = ("JP", "KR", "TH")
-DEFAULT_PROTOCOL = "sstp" if sys.platform == "win32" else "sslvp"
+DEFAULT_PROTOCOL = "sslvp"
 
 if getattr(sys, "frozen", False):
     ROOT_DIR = os.path.dirname(sys.executable)
@@ -210,8 +210,9 @@ class _SheetFallback(Gtk.Box):
             reveal_child=False,
             visible=False,
         )
+        self._revealer.set_vexpand(False)
         self.append(self._revealer)
-        self._log_height = max(80, int(initial_height))
+        self._log_height = max(60, int(initial_height))
         self._panel: Optional[Gtk.Widget] = None
         self._handle: Optional[Gtk.Widget] = None
 
@@ -241,42 +242,81 @@ class _SheetFallback(Gtk.Box):
 
     def _attach_sheet(self, panel: Gtk.Widget) -> None:
         self._panel = panel
-        panel.set_size_request(-1, 80)
+        panel.set_size_request(-1, 60)
         panel.props.height_request = self._log_height
 
         # Drag handle at the top of the log panel
         handle = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         handle.add_css_class("log-drag-handle")
-        handle.props.height_request = 10
+        handle.props.height_request = 12
+        handle.set_hexpand(True)
         try:
             handle.set_cursor_from_name("row-resize")
         except Exception:
             pass
 
         grip = Gtk.Box()
-        grip.props.width_request = 38
-        grip.props.height_request = 3
+        grip.props.width_request = 44
+        grip.props.height_request = 4
         grip.props.halign = Gtk.Align.CENTER
         grip.props.valign = Gtk.Align.CENTER
+        grip.set_hexpand(True)
         grip.add_css_class("log-drag-grip")
         handle.append(grip)
 
         drag = Gtk.GestureDrag()
-        initial_h = [self._log_height]
+        drag_state = {
+            "start_x": 0.0,
+            "start_y": 0.0,
+            "start_root_y": 0.0,
+            "start_h": self._log_height,
+            "use_root": False,
+        }
 
-        def on_drag_begin(_g, _x, _y):
+        def _to_root_y(widget: Gtk.Widget, root: Gtk.Widget, x: float, y: float):
+            try:
+                res = widget.translate_coordinates(root, x, y)
+            except Exception:
+                return None
+            if isinstance(res, tuple):
+                if len(res) == 3 and res[0]:
+                    return float(res[2])
+                if len(res) == 2:
+                    return float(res[1])
+            return None
+
+        def on_drag_begin(_g, sx, sy):
             curr = panel.get_height()
-            initial_h[0] = curr if curr > 0 else self._log_height
+            drag_state["start_x"] = float(sx)
+            drag_state["start_y"] = float(sy)
+            drag_state["start_h"] = curr if curr > 0 else self._log_height
+            root = self.get_root()
+            ry = _to_root_y(handle, root, sx, sy) if root is not None else None
+            if ry is not None:
+                drag_state["start_root_y"] = ry
+                drag_state["use_root"] = True
+            else:
+                drag_state["use_root"] = False
 
-        def on_drag_update(_g, _ox, oy):
-            # Dragging upwards (negative oy) increases panel height
+        def on_drag_update(_g, ox, oy):
+            # Translate into stationary root-window coordinates so moving the handle
+            # while resizing does not cause coordinate feedback oscillation/jumps.
             root = self.get_root()
             total_h = root.get_height() if root and hasattr(root, "get_height") else 700
-            # Leave at least 320px for the header bar and splitview content
-            max_h = max(100, min(int(total_h * 0.55), total_h - 320))
-            new_h = int(max(80, min(max_h, initial_h[0] - oy)))
-            self._log_height = new_h
-            panel.props.height_request = new_h
+            max_h = max(160, min(int(total_h * 0.80), total_h - 160))
+            delta_y = float(oy)
+            if drag_state["use_root"] and root is not None:
+                ry = _to_root_y(
+                    handle, root,
+                    drag_state["start_x"] + float(ox),
+                    drag_state["start_y"] + float(oy),
+                )
+                if ry is not None:
+                    delta_y = ry - drag_state["start_root_y"]
+            new_h = int(max(60, min(max_h, drag_state["start_h"] - delta_y)))
+            if new_h != self._log_height:
+                self._log_height = new_h
+                panel.props.height_request = new_h
 
         def on_drag_end(_g, _ox, _oy):
             root = self.get_root()
@@ -600,8 +640,8 @@ def sort_servers(servers: List[VpnServer], mode: str) -> List[VpnServer]:
 
 
 def recommended_server(servers: List[VpnServer]) -> Optional[VpnServer]:
-    """Best pick right now: SSTP on Windows, SSL-VPN on Linux, JP/KR/TH first, then score."""
-    target_proto = Protocol.SSTP if sys.platform == "win32" else Protocol.SSLVP
+    """Best pick right now: SSL-VPN first, JP/KR/TH first, then score."""
+    target_proto = Protocol.SSLVP
     pool_all = [s for s in servers if s.supports(target_proto)]
     pool = [s for s in pool_all
             if (s.country_code or "").upper() in _QUICK_COUNTRIES]
@@ -613,7 +653,7 @@ def recommended_server(servers: List[VpnServer]) -> Optional[VpnServer]:
 
 def quick_stack(servers: List[VpnServer], limit: int = 3) -> List[VpnServer]:
     """A short list of one-click servers for the 'recommended' strip."""
-    target_proto = Protocol.SSTP if sys.platform == "win32" else Protocol.SSLVP
+    target_proto = Protocol.SSLVP
     picks: List[VpnServer] = []
     preferred = [s for s in servers
                  if (s.country_code or "").upper() in _QUICK_COUNTRIES
@@ -1537,6 +1577,10 @@ class VpnGateWindow(Adw.ApplicationWindow):
                               tooltip_text=_("Copy the whole log"))
         copy_btn.connect("clicked", self._copy_log)
         head.append(copy_btn)
+        crash_btn = Gtk.Button(icon_name="folder-open-symbolic",
+                               tooltip_text=_("Open crash logs folder"))
+        crash_btn.connect("clicked", self._open_crash_logs_folder)
+        head.append(crash_btn)
         close_btn = Gtk.Button(icon_name="window-close-symbolic",
                                tooltip_text=_("Close the log (Esc)"))
         close_btn.connect("clicked", lambda *_: self._close_sheet())
@@ -1579,6 +1623,19 @@ class VpnGateWindow(Adw.ApplicationWindow):
             self._open_sheet()
         else:
             self._close_sheet()
+
+    def _open_crash_logs_folder(self, *_args) -> None:
+        os.makedirs(_CRASH_REPORTS_DIR, exist_ok=True)
+        target = _CRASH_REPORTS_DIR if os.path.isdir(_CRASH_REPORTS_DIR) else STATE_DIR
+        try:
+            if sys.platform == "win32":
+                os.startfile(target)  # type: ignore[attr-defined]
+            else:
+                subprocess.Popen(["xdg-open", target],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception as exc:
+            self.toast(_("Crash logs path: {path}").format(path=target))
+            self._append_log(f"[crash] Could not open folder ({exc}); path: {target}")
 
     def _log_follow(self) -> bool:
         if self.follow.get_active():
@@ -2096,7 +2153,7 @@ class VpnGateWindow(Adw.ApplicationWindow):
         try:
             protocol = Protocol(self._protocol_choice.get(hostname, DEFAULT_PROTOCOL))
         except ValueError:
-            protocol = Protocol.SSTP if sys.platform == "win32" else Protocol.SSLVP
+            protocol = Protocol.SSLVP
         if not server.supports(protocol):
             if server.protocols:
                 protocol = server.protocols[0]
@@ -2110,7 +2167,9 @@ class VpnGateWindow(Adw.ApplicationWindow):
     def _on_quick_connect(self, _button, server: VpnServer) -> None:
         if not self._can_connect():
             return
-        target_proto = Protocol.SSTP if sys.platform == "win32" else Protocol.SSLVP
+        target_proto = Protocol.SSLVP if server.supports(Protocol.SSLVP) else (
+            server.protocols[0] if server.protocols else Protocol.SSLVP
+        )
         self._auto_reconnecting = False
         self._auto_reconnect_attempt = 0
         self._connect(server, target_proto)
@@ -2772,7 +2831,7 @@ class VpnGateWindow(Adw.ApplicationWindow):
             self._update_buttons()
             return
         if protocol is None:
-            target_proto = Protocol.SSTP if sys.platform == "win32" else Protocol.SSLVP
+            target_proto = Protocol.SSLVP
             protocol = target_proto if server.supports(target_proto) else (server.protocols[0] if server.protocols else target_proto)
 
         max_attempts = int(self.settings.get("auto_reconnect_retries", DEFAULT_AUTO_RECONNECT_RETRIES))
@@ -3987,6 +4046,7 @@ class VpnGateWindow(Adw.ApplicationWindow):
 # ---------------------------------------------------------------------------
 
 def main() -> None:
+    _install_crash_capture()
     app = VpnGateApp()
     # Optional smoke test: VG_UI_SELFTEST=1 quits after ~6 s and writes a
     # marker file, which lets an automation session verify the whole UI.

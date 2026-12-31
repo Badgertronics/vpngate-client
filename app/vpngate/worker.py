@@ -6,6 +6,7 @@ only asked for authorisation once.
 """
 from __future__ import annotations
 
+import faulthandler
 import json
 import os
 import subprocess
@@ -366,9 +367,71 @@ def _jsonable(info: dict) -> dict:
     return out
 
 
+_WORKER_CRASH_HANDLE = None
+
+
+def _install_worker_crash_capture() -> None:
+    """Persist native faults and unhandled exceptions in the privileged worker."""
+    global _WORKER_CRASH_HANDLE
+    try:
+        crash_dir = os.path.join(STATE_DIR, "crash_reports")
+        os.makedirs(crash_dir, exist_ok=True)
+        log_path = os.path.join(STATE_DIR, "worker_crash.log")
+        handle = open(log_path, "a", buffering=1, encoding="utf-8", errors="replace")
+        _WORKER_CRASH_HANDLE = handle
+        handle.write(
+            f"\n=== worker start {time.strftime('%Y-%m-%d %H:%M:%S %z')} "
+            f"pid={os.getpid()} platform={sys.platform} ===\n"
+        )
+        handle.flush()
+        try:
+            faulthandler.enable(file=handle, all_threads=True)
+        except Exception:
+            pass
+    except OSError:
+        return
+
+    def _dump(label: str, exc_type, exc_value, exc_tb) -> None:
+        try:
+            text = (
+                f"\n--- worker crash ({label}) {time.strftime('%Y-%m-%d %H:%M:%S %z')} ---\n"
+                + "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+            )
+            if _WORKER_CRASH_HANDLE is not None and not _WORKER_CRASH_HANDLE.closed:
+                _WORKER_CRASH_HANDLE.write(text)
+                _WORKER_CRASH_HANDLE.flush()
+            stamp = time.strftime("%Y%m%d_%H%M%S")
+            report_path = os.path.join(STATE_DIR, "crash_reports", f"crash_worker_{stamp}_{os.getpid()}.txt")
+            with open(report_path, "w", encoding="utf-8", errors="replace") as f:
+                f.write(text)
+        except Exception:
+            pass
+
+    prev_sys = sys.excepthook
+
+    def _sys_hook(k, v, tb) -> None:
+        _dump(f"unhandled {getattr(k, '__name__', 'Exception')}", k, v, tb)
+        if prev_sys:
+            prev_sys(k, v, tb)
+
+    sys.excepthook = _sys_hook
+
+    if hasattr(threading, "excepthook"):
+        prev_thr = threading.excepthook
+
+        def _thr_hook(args) -> None:
+            _dump(f"thread {getattr(args.exc_type, '__name__', 'Exception')}",
+                  args.exc_type, args.exc_value, args.exc_traceback)
+            if prev_thr:
+                prev_thr(args)
+
+        threading.excepthook = _thr_hook
+
+
 def main() -> None:
     if len(sys.argv) > 1 and sys.argv[1] in ("--check", "-c"):
         sys.exit(0)
+    _install_worker_crash_capture()
     worker = Worker()
     uid = getattr(os, "getuid", lambda: 0)()
     _emit({"event": "ready", "uid": uid})

@@ -582,6 +582,7 @@ class SoftEtherBackend(Backend):
 
     _owner_lock = threading.Lock()
     _current_owner_id: int = 0
+    _consecutive_failures: int = 0
 
     def __init__(self) -> None:
         self._abort_requested = False
@@ -598,11 +599,30 @@ class SoftEtherBackend(Backend):
         with SoftEtherBackend._owner_lock:
             return oid is None or oid == SoftEtherBackend._current_owner_id
 
+    @classmethod
+    def _record_failure(cls) -> int:
+        with cls._owner_lock:
+            cls._consecutive_failures += 1
+            return cls._consecutive_failures
+
+    @classmethod
+    def _reset_failures(cls) -> None:
+        with cls._owner_lock:
+            cls._consecutive_failures = 0
+
+    @classmethod
+    def _failure_count(cls) -> int:
+        with cls._owner_lock:
+            return cls._consecutive_failures
+
     def abort(self, emit: Emit) -> None:
         self._abort_requested = True
+        self._record_failure()
         _log_emit(emit, "Aborting SoftEther connection ...")
         if self._is_current_owner():
-            self._run_commands([f"AccountDisconnect {self.ACCOUNT}", f"AccountDelete {self.ACCOUNT}"], timeout=10)
+            self._run_commands([f"AccountDisconnect {self.ACCOUNT}"], timeout=8)
+            time.sleep(0.3)
+            self._run_commands([f"AccountDelete {self.ACCOUNT}"], timeout=8)
 
     def available(self) -> bool:
         if sys.platform == "win32":
@@ -738,21 +758,22 @@ class SoftEtherBackend(Backend):
             time.sleep(1)
         return nic
 
-    def _session_and_adapter(self, emit: Emit) -> bool:
-        """Wait for the virtual adapter to come up.
-
-        The kernel tap is attached to the session on connect, so its
-        presence is the reliable evidence that the dial succeeded;
-        vpncmd status answers can block for tens of seconds right at
-        that moment and must not gate the flow.  A zombie session is
-        caught later by the DHCP phase failing.
-        """
+    def _session_and_adapter(self, emit: Emit, timeout: int = 30) -> bool:
+        """Wait for the SoftEther session and virtual adapter to come up."""
         iface = self._iface()
-        deadline = time.time() + 30
+        deadline = time.time() + max(15, min(int(timeout or 30), 90))
+        last_status = ""
         while time.time() < deadline:
-            if netutil.interface_up(iface):
+            if self._abort_requested or not self._is_current_owner():
+                return False
+            out = self._run_commands([f"AccountStatusGet {self.ACCOUNT}"], timeout=6)
+            status, is_connected = self._parse_status(out)
+            if status and status != last_status:
+                last_status = status
+                _log_emit(emit, f"[sslvpn] Status: {status}")
+            if is_connected and netutil.interface_up(iface):
                 return True
-            time.sleep(2)
+            time.sleep(1.5)
         return False
 
     def _install_dns(self, iface: str, servers: List[str], emit: Emit) -> None:
@@ -771,7 +792,8 @@ class SoftEtherBackend(Backend):
         self._abort_requested = False
         self._claim_ownership()
         if sys.platform == "win32":
-            return self._connect_windows(server, protocol, emit, workdir)
+            return self._connect_windows(server, protocol, emit, workdir,
+                                         timeout=timeout, retries=retries)
 
         port = server.ssl_vpn_port
         if not port:
@@ -797,9 +819,11 @@ class SoftEtherBackend(Backend):
             _log_emit(emit, f"[sslvpn 3/5] Dial attempt {attempt}/{retries} -> {target} "
                             "(fresh virtual NIC + account)")
             self._reset_nic(self.NIC, emit)
+            # Disconnect and delete in separate steps so AccountDelete does not race AccountDisconnect
+            self._run_commands([f"AccountDisconnect {self.ACCOUNT}"], timeout=20)
+            time.sleep(0.5)
+            self._run_commands([f"AccountDelete {self.ACCOUNT}"], timeout=20)
             commands = [
-                f"AccountDisconnect {self.ACCOUNT}",
-                f"AccountDelete {self.ACCOUNT}",
                 f"AccountCreate {self.ACCOUNT} /SERVER:{target} "
                 f"/HUB:{SOFTETHER_HUB} /USERNAME:{VPN_USERNAME} "
                 f"/NICNAME:{self.NIC}",
@@ -807,10 +831,11 @@ class SoftEtherBackend(Backend):
                 f"/TYPE:standard",
                 f"AccountServerCertDisable {self.ACCOUNT}",
                 f"AccountStatusHide {self.ACCOUNT}",
+                f"AccountRetrySet {self.ACCOUNT} /NUM:2 /INTERVAL:5",
                 f"AccountConnect {self.ACCOUNT}",
             ]
             self._run_commands(commands, timeout=min(timeout, 90))
-            if self._session_and_adapter(emit):
+            if self._session_and_adapter(emit, timeout=timeout):
                 break
             if not self._is_current_owner():
                 raise BackendError("Connection aborted by user.")
@@ -820,6 +845,7 @@ class SoftEtherBackend(Backend):
                                    timeout=min(timeout, 40))
         else:
             if not self._abort_requested and self._is_current_owner():
+                self._record_failure()
                 self._run_commands([f"AccountDelete {self.ACCOUNT}"], timeout=40)
                 raise BackendError(f"The SSL-VPN session was not established ({last_error}).")
             if not self._abort_requested:
@@ -854,6 +880,7 @@ class SoftEtherBackend(Backend):
         netutil.install_tunnel_default(gateway, iface, server.ip, physical)
         _log_emit(emit, f"[sslvpn 5/5] Connected in {_since(started)}: "
                         f"{iface} carries {ip or '?'}, gateway {gateway}")
+        self._reset_failures()
         return {
             "protocol": protocol.value,
             "server": f"{server.hostname} ({server.ip})",
@@ -935,8 +962,98 @@ class SoftEtherBackend(Backend):
             return status or "connected", True
         return status, False
 
+    def _ensure_windows_service(self, emit: Emit) -> bool:
+        """Ensure the Windows SoftEther VPN Client service (SEVPNCLIENT) is running."""
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            q = subprocess.run(
+                ["sc", "query", "SEVPNCLIENT"],
+                capture_output=True, text=True, timeout=10,
+                creationflags=creation_flags,
+            )
+            if "RUNNING" in (q.stdout or "").upper():
+                return True
+        except Exception:
+            return True  # Service might be running in non-service mode
+
+        _log_emit(emit, "[sslvpn] Starting SoftEther VPN Client service (SEVPNCLIENT) ...")
+        for cmd in (["net", "start", "SEVPNCLIENT"], ["sc", "start", "SEVPNCLIENT"]):
+            try:
+                subprocess.run(cmd, capture_output=True, text=True, timeout=20,
+                               creationflags=creation_flags)
+            except Exception:
+                pass
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                try:
+                    q = subprocess.run(
+                        ["sc", "query", "SEVPNCLIENT"],
+                        capture_output=True, text=True, timeout=5,
+                        creationflags=creation_flags,
+                    )
+                    if "RUNNING" in (q.stdout or "").upper():
+                        time.sleep(1.0)
+                        return True
+                except Exception:
+                    break
+                time.sleep(0.5)
+        return False
+
+    def _restart_windows_service(self, emit: Emit) -> None:
+        """Cleanly restart SEVPNCLIENT on Windows to recover from wedged sessions/NICs."""
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        _log_emit(emit, "[sslvpn] Restarting SoftEther VPN Client service (SEVPNCLIENT) for a clean state ...")
+        try:
+            subprocess.run(["net", "stop", "SEVPNCLIENT", "/y"],
+                           capture_output=True, text=True, timeout=20,
+                           creationflags=creation_flags)
+        except Exception:
+            pass
+
+        # Wait briefly for service stop; force-kill stuck vpnclient processes only if still alive
+        stop_deadline = time.time() + 4
+        stopped = False
+        while time.time() < stop_deadline:
+            try:
+                q = subprocess.run(["sc", "query", "SEVPNCLIENT"],
+                                   capture_output=True, text=True, timeout=5,
+                                   creationflags=creation_flags)
+                if "STOPPED" in (q.stdout or "").upper():
+                    stopped = True
+                    break
+            except Exception:
+                break
+            time.sleep(0.4)
+
+        if not stopped:
+            for proc_name in ("vpnclient_x64.exe", "vpnclient.exe"):
+                try:
+                    subprocess.run(["taskkill", "/F", "/IM", proc_name],
+                                   capture_output=True, text=True, timeout=8,
+                                   creationflags=creation_flags)
+                except Exception:
+                    pass
+            time.sleep(1.0)
+
+        try:
+            subprocess.run(["net", "start", "SEVPNCLIENT"],
+                           capture_output=True, text=True, timeout=20,
+                           creationflags=creation_flags)
+        except Exception:
+            pass
+
+        # Wait until vpncmd can talk to the restarted local daemon
+        ready_deadline = time.time() + 12
+        while time.time() < ready_deadline:
+            if self._abort_requested or not self._is_current_owner():
+                return
+            out = self._run_commands(["NicList"], timeout=8)
+            if out.strip() and "Error code: 1" not in out:
+                return
+            time.sleep(0.8)
+
     def _connect_windows(self, server: VpnServer, protocol: Protocol, emit: Emit,
-                         workdir: str) -> dict:
+                         workdir: str, timeout: int = 30, retries: int = 1) -> dict:
         if self._owner_id is None:
             self._claim_ownership()
         port = server.ssl_vpn_port
@@ -947,52 +1064,104 @@ class SoftEtherBackend(Backend):
         started = time.monotonic()
         _log_emit(emit, f"[sslvpn] Starting SSL-VPN (SoftEther) -> {target} [hub {SOFTETHER_HUB}, user {VPN_USERNAME}]")
 
+        # Ensure SEVPNCLIENT is healthy; restart automatically if a previous session failed/aborted
+        self._ensure_windows_service(emit)
+        if self._failure_count() >= 1:
+            self._restart_windows_service(emit)
+            if self._abort_requested or not self._is_current_owner():
+                raise BackendError("Connection aborted by user.")
+
         # Ensure Virtual NIC exists in SoftEther
-        self._run_commands([f"NicCreate {self.NIC}", f"NicEnable {self.NIC}"], timeout=30)
+        nic_out = self._run_commands([f"NicCreate {self.NIC}", f"NicEnable {self.NIC}"], timeout=25)
+        if not nic_out.strip() or "Error code: 1" in nic_out:
+            self._restart_windows_service(emit)
+            if self._abort_requested or not self._is_current_owner():
+                raise BackendError("Connection aborted by user.")
+            self._run_commands([f"NicCreate {self.NIC}", f"NicEnable {self.NIC}"], timeout=25)
+
         if self._abort_requested or not self._is_current_owner():
             if self._is_current_owner():
-                self._run_commands([f"AccountDisconnect {self.ACCOUNT}"], timeout=20)
+                self._run_commands([f"AccountDisconnect {self.ACCOUNT}"], timeout=15)
             raise BackendError("Connection aborted by user.")
 
-        # Clear any stale vpngate account session and dial
+        # Disconnect and delete any stale vpngate account in separate steps
+        self._run_commands([f"AccountDisconnect {self.ACCOUNT}"], timeout=15)
+        time.sleep(0.5)
+        del_out = self._run_commands([f"AccountDelete {self.ACCOUNT}"], timeout=15)
+        if "Error code: 44" in del_out or "Error code: 1" in del_out:
+            self._restart_windows_service(emit)
+            if self._abort_requested or not self._is_current_owner():
+                raise BackendError("Connection aborted by user.")
+            self._run_commands([f"AccountDelete {self.ACCOUNT}"], timeout=15)
+
         commands = [
-            f"AccountDisconnect {self.ACCOUNT}",
-            f"AccountDelete {self.ACCOUNT}",
             f"AccountCreate {self.ACCOUNT} /SERVER:{target} /HUB:{SOFTETHER_HUB} /USERNAME:{VPN_USERNAME} /NICNAME:{self.NIC}",
             f"AccountPasswordSet {self.ACCOUNT} /PASSWORD:{VPN_PASSWORD} /TYPE:standard",
             f"AccountServerCertDisable {self.ACCOUNT}",
             f"AccountStatusHide {self.ACCOUNT}",
+            f"AccountRetrySet {self.ACCOUNT} /NUM:2 /INTERVAL:5",
             f"AccountConnect {self.ACCOUNT}",
         ]
         if not self._is_current_owner():
             raise BackendError("Connection aborted by user.")
-        self._run_commands(commands, timeout=40)
+        create_out = self._run_commands(commands, timeout=35)
+        if "Error code: 43" in create_out or "Error code: 1" in create_out or not create_out.strip():
+            self._restart_windows_service(emit)
+            if self._abort_requested or not self._is_current_owner():
+                raise BackendError("Connection aborted by user.")
+            self._run_commands([f"AccountDelete {self.ACCOUNT}"], timeout=15)
+            create_out = self._run_commands(commands, timeout=35)
+
         if self._abort_requested or not self._is_current_owner():
             if self._is_current_owner():
-                self._run_commands([f"AccountDisconnect {self.ACCOUNT}"], timeout=20)
+                self._run_commands([f"AccountDisconnect {self.ACCOUNT}"], timeout=15)
+                self._run_commands([f"AccountDelete {self.ACCOUNT}"], timeout=15)
             raise BackendError("Connection aborted by user.")
         _log_emit(emit, f"[sslvpn] Dialing {target} ...")
 
-        deadline = time.time() + 35
+        dial_timeout = max(15, min(int(timeout or 35), 90))
+        deadline = time.time() + dial_timeout
         established = False
+        last_status = ""
+        empty_polls = 0
         while time.time() < deadline:
             if self._abort_requested or not self._is_current_owner():
                 if self._is_current_owner():
-                    self._run_commands([f"AccountDisconnect {self.ACCOUNT}"], timeout=20)
+                    self._run_commands([f"AccountDisconnect {self.ACCOUNT}"], timeout=15)
+                    self._run_commands([f"AccountDelete {self.ACCOUNT}"], timeout=15)
                 raise BackendError("Connection aborted by user.")
-            out = self._run_commands([f"AccountStatusGet {self.ACCOUNT}"], timeout=15)
-            _status, is_connected = self._parse_status(out)
+            out = self._run_commands([f"AccountStatusGet {self.ACCOUNT}"], timeout=12)
+            if not out.strip() or "Error code: 1" in out:
+                empty_polls += 1
+                if empty_polls >= 2:
+                    self._record_failure()
+                    raise BackendError("SoftEther local service stopped responding; it will restart automatically on the next attempt.")
+                time.sleep(1.0)
+                continue
+            empty_polls = 0
+            status, is_connected = self._parse_status(out)
+            if status and status != last_status:
+                last_status = status
+                _log_emit(emit, f"[sslvpn] Status: {status}")
             if is_connected:
                 established = True
                 break
+            if "Error code: 36" in out:
+                self._record_failure()
+                raise BackendError("SoftEther account was removed or failed to create.")
             if "Error code: 43" in out:
+                self._record_failure()
                 raise BackendError("The SoftEther Virtual Network Adapter is already in use by another VPN connection.")
             time.sleep(1.5)
 
         if not established:
+            self._record_failure()
             if self._is_current_owner():
-                self._run_commands([f"AccountDisconnect {self.ACCOUNT}"], timeout=20)
-            raise BackendError("The SSL-VPN session was not established in time.")
+                self._run_commands([f"AccountDisconnect {self.ACCOUNT}"], timeout=15)
+                time.sleep(0.3)
+                self._run_commands([f"AccountDelete {self.ACCOUNT}"], timeout=15)
+            detail_msg = f" (last status: {last_status})" if last_status else ""
+            raise BackendError(f"The SSL-VPN session was not established in time{detail_msg}.")
 
         _log_emit(emit, f"[sslvpn] Session established in {_since(started)}; waiting for IP address ...")
 
@@ -1002,7 +1171,8 @@ class SoftEtherBackend(Backend):
         while time.time() < ip_deadline:
             if self._abort_requested or not self._is_current_owner():
                 if self._is_current_owner():
-                    self._run_commands([f"AccountDisconnect {self.ACCOUNT}"], timeout=20)
+                    self._run_commands([f"AccountDisconnect {self.ACCOUNT}"], timeout=15)
+                    self._run_commands([f"AccountDelete {self.ACCOUNT}"], timeout=15)
                 raise BackendError("Connection aborted by user.")
             proc = subprocess.run(
                 ["powershell", "-NoProfile", "-Command",
@@ -1016,6 +1186,7 @@ class SoftEtherBackend(Backend):
                 break
             time.sleep(1)
 
+        self._reset_failures()
         _log_emit(emit, f"[sslvpn] Connected in {_since(started)}: adapter carries {ip or 'DHCP assigned'}")
         return {
             "protocol": protocol.value,
@@ -1034,8 +1205,9 @@ class SoftEtherBackend(Backend):
             return
         if sys.platform == "win32":
             _log_emit(emit, "[sslvpn] Closing the SoftEther session ...")
-            self._run_commands([f"AccountDisconnect {self.ACCOUNT}",
-                                f"AccountDelete {self.ACCOUNT}"], timeout=20)
+            self._run_commands([f"AccountDisconnect {self.ACCOUNT}"], timeout=15)
+            time.sleep(0.3)
+            self._run_commands([f"AccountDelete {self.ACCOUNT}"], timeout=15)
             _log_emit(emit, "SSL-VPN disconnected.")
             return
 
