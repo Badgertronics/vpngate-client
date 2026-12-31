@@ -334,17 +334,29 @@ def protocol_chip(value: str) -> Gtk.Label:
                      css_classes=["chip", _PROTOCOL_CHIP.get(value, "chip-slate")])
 
 
-def real_ping_chip(real_ms: Optional[int] = None) -> Gtk.Label:
-    """Chip displaying real direct latency from client PC to VPN server."""
+def real_ping_chip(real_ms: Optional[int] = None,
+                   verified_protocols: Optional[list] = None,
+                   probe_detail: str = "") -> Gtk.Label:
+    """Chip displaying real direct latency & protocol-handshake verification."""
     if real_ms is None:
         return Gtk.Label(label="⚡ —",
-                         tooltip_text=_("Direct delay from this PC: Not tested yet (click Ping to test)"),
+                         tooltip_text=_("Not tested yet (click Ping to test VPN handshake & delay)"),
                          css_classes=["chip", "chip-slate"])
     if real_ms < 0:
-        return Gtk.Label(label=_("⚡ Offline"),
-                         tooltip_text=_("Direct delay from this PC: Unreachable (timed out)"),
+        is_blocked = bool(probe_detail) and any(
+            k in probe_detail.lower() for k in ("blocked", "handshake", "rejected", "ssl", "eof", "reset")
+        )
+        label = _("✗ Blocked") if is_blocked else _("⚡ Offline")
+        tip = probe_detail or _("Unreachable (timed out or blocked)")
+        return Gtk.Label(label=label, tooltip_text=tip,
                          css_classes=["chip", "chip-ping-slow"])
     level = ping_level(real_ms)
+    if verified_protocols:
+        proto_str = ", ".join(protocol_name(p) for p in verified_protocols)
+        tip = _("Verified connectable via {protos} • Direct delay: {ms} ms").format(
+            protos=proto_str, ms=real_ms)
+        return Gtk.Label(label=f"✓ {real_ms} ms", tooltip_text=tip,
+                         css_classes=["chip", _PING_CHIP[level]])
     return Gtk.Label(label=f"⚡ {real_ms} ms",
                      tooltip_text=_("Direct delay from this PC: {ms} ms").format(ms=real_ms),
                      css_classes=["chip", _PING_CHIP[level]])

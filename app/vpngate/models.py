@@ -408,6 +408,8 @@ class VpnServer:
     operator: str = ""
     score: int = 0
     real_ping_ms: Optional[int] = None      # Measured latency from client PC in ms (-1 if unreachable)
+    verified_protocols: list[str] = field(default_factory=list)
+    probe_detail: str = ""
 
     # Protocol specific bits
     ssl_vpn_port: Optional[int] = None      # SoftEther / SSL-VPN TCP port
@@ -505,6 +507,8 @@ class VpnServer:
             "speed_mbps": self.speed_mbps,
             "ping_ms": self.ping_ms,
             "real_ping_ms": self.real_ping_ms,
+            "verified_protocols": list(self.verified_protocols),
+            "probe_detail": self.probe_detail,
             "score": self.score,
             "ssl_vpn_port": self.ssl_vpn_port,
             "l2tp_supported": self.l2tp_supported,

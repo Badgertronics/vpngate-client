@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -420,8 +421,8 @@ def measure_server_latency(server, timeout: float = 0.8) -> int:
             err = s.connect_ex((ip, p))
             s.close()
             dt = int((time.perf_counter() - t0) * 1000)
-            # 0 = connected; 10061 (Win) or 111 (Linux) = connection refused (host is alive and replied with RST)
-            if err in (0, 10061, 111):
+            # Only count actual TCP accept (0); ECONNREFUSED means the VPN port is closed/refused.
+            if err == 0:
                 return max(1, dt)
         except Exception:
             pass
@@ -443,6 +444,255 @@ def measure_server_latency(server, timeout: float = 0.8) -> int:
                 return max(1, int(float(m.group(1))))
     except Exception:
         pass
+    return -1
+
+
+def probe_sslvpn_handshake(ip: str, port: int = 443,
+                           timeout: float = 3.5) -> Tuple[bool, int, bool, str]:
+    """Perform a real TLS + SoftEther HTTP endpoint probe without creating a tunnel.
+
+    Returns ``(ok, tcp_ms, tcp_ok, detail)`` where ``ok`` is True only when both
+    TLS handshake and the SoftEther ``/vpnsvc/connect.cgi`` HTTP response succeed.
+    """
+    tcp_ok = False
+    tcp_ms = -1
+    raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    raw.settimeout(timeout)
+    ss = None
+    try:
+        t0 = time.perf_counter()
+        raw.connect((ip, int(port)))
+        tcp_ms = max(1, int((time.perf_counter() - t0) * 1000))
+        tcp_ok = True
+
+        ctx = ssl._create_unverified_context()
+        ss = ctx.wrap_socket(raw, server_hostname=ip)
+        ss.settimeout(timeout)
+        req = (
+            f"POST /vpnsvc/connect.cgi HTTP/1.1\r\n"
+            f"Host: {ip}:{int(port)}\r\n"
+            f"Content-Type: image/jpeg\r\n"
+            f"Connection: Keep-Alive\r\n"
+            f"Content-Length: 4\r\n\r\nTEST"
+        ).encode("ascii")
+        ss.sendall(req)
+        resp = ss.recv(256)
+        first = resp.split(b"\r\n", 1)[0].decode("latin1", "replace").strip()
+        if first.startswith("HTTP/"):
+            return True, tcp_ms, True, f"SSL-VPN OK ({tcp_ms} ms)"
+        return False, -1, True, "SSL-VPN no HTTP response"
+    except Exception as exc:
+        reason = f"{type(exc).__name__}: {exc}"
+        return False, -1, tcp_ok, reason[:80]
+    finally:
+        for sock in (ss, raw):
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+
+def probe_sstp_handshake(ip: str, sni_host: str, port: int = 443,
+                         timeout: float = 3.5) -> Tuple[bool, int, bool, str]:
+    """Perform a real MS-SSTP TLS + SNI + SSTP_DUPLEX_POST probe.
+
+    Returns ``(ok, tcp_ms, tcp_ok, detail)`` where ``ok`` is True only when the
+    server answers ``HTTP/1.1 200 OK`` to the SSTP duplex request.
+    """
+    sni = (sni_host or ip).strip()
+    if sni and "." not in sni and sni != ip:
+        sni = f"{sni}.opengw.net"
+    tcp_ok = False
+    tcp_ms = -1
+    raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    raw.settimeout(timeout)
+    ss = None
+    try:
+        t0 = time.perf_counter()
+        raw.connect((ip, int(port)))
+        tcp_ms = max(1, int((time.perf_counter() - t0) * 1000))
+        tcp_ok = True
+
+        ctx = ssl._create_unverified_context()
+        ss = ctx.wrap_socket(raw, server_hostname=sni)
+        ss.settimeout(timeout)
+        req = (
+            "SSTP_DUPLEX_POST /sra_{BA195980-CD49-458b-9E23-C84EE0ADCD75}/ HTTP/1.1\r\n"
+            "SSTPCORRELATIONID: {00000000-0000-0000-0000-000000000001}\r\n"
+            f"Host: {sni}\r\n"
+            "Content-Length: 18446744073709551615\r\n\r\n"
+        ).encode("ascii")
+        ss.sendall(req)
+        resp = ss.recv(256)
+        first = resp.split(b"\r\n", 1)[0].decode("latin1", "replace").strip()
+        if "200" in first and first.startswith("HTTP/"):
+            return True, tcp_ms, True, f"SSTP OK ({tcp_ms} ms)"
+        return False, -1, True, f"SSTP rejected ({first[:32] or 'empty'})"
+    except Exception as exc:
+        reason = f"{type(exc).__name__}: {exc}"
+        return False, -1, tcp_ok, reason[:80]
+    finally:
+        for sock in (ss, raw):
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+
+def probe_openvpn_handshake(ip: str, port: int, is_udp: bool = False,
+                            timeout: float = 2.5) -> Tuple[bool, int, bool, str]:
+    """Send a single OpenVPN P_CONTROL_HARD_RESET_CLIENT_V2 packet and verify reply.
+
+    Returns ``(ok, rtt_ms, tcp_ok, detail)``.
+    """
+    session_id = os.urandom(8)
+    # opcode 7 (P_CONTROL_HARD_RESET_CLIENT_V2) << 3 | key_id 0 = 0x38
+    payload = b"\x38" + session_id + b"\x00\x00\x00\x00\x00"
+    if is_udp:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(timeout)
+        try:
+            t0 = time.perf_counter()
+            sock.sendto(payload, (ip, int(port)))
+            data, _ = sock.recvfrom(256)
+            dt = max(1, int((time.perf_counter() - t0) * 1000))
+            if data and (data[0] >> 3) == 8:
+                return True, dt, False, f"OpenVPN UDP OK ({dt} ms)"
+            return False, -1, False, "OpenVPN UDP unexpected reply"
+        except Exception as exc:
+            return False, -1, False, f"{type(exc).__name__}: {exc}"[:80]
+        finally:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    tcp_ok = False
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        t0 = time.perf_counter()
+        sock.connect((ip, int(port)))
+        tcp_ms = max(1, int((time.perf_counter() - t0) * 1000))
+        tcp_ok = True
+        sock.sendall(struct.pack("!H", len(payload)) + payload)
+        resp = sock.recv(256)
+        if len(resp) >= 3 and (resp[2] >> 3) == 8:
+            return True, tcp_ms, True, f"OpenVPN TCP OK ({tcp_ms} ms)"
+        return False, -1, True, "OpenVPN TCP no server reset"
+    except Exception as exc:
+        return False, -1, tcp_ok, f"{type(exc).__name__}: {exc}"[:80]
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+def probe_server_connectability(server, preferred_protocol: Optional[str] = None,
+                                timeout: float = 3.5) -> dict:
+    """Verify whether *server* actually completes VPN protocol handshakes from this network.
+
+    Unlike plain TCP/ICMP ping (which still shows green when DPI drops TLS or VPN
+    packets), this performs lightweight non-invasive L7 handshakes for SSL-VPN,
+    MS-SSTP, and OpenVPN without touching TUN devices or system routes.
+    """
+    ip = getattr(server, "ip", "") or ""
+    if not ip:
+        return {
+            "reachable": False,
+            "rtt_ms": -1,
+            "verified_protocols": [],
+            "best_protocol": "",
+            "tcp_reachable": False,
+            "detail": "Missing server IP",
+        }
+
+    ssl_port = getattr(server, "ssl_vpn_port", None)
+    sstp_port = getattr(server, "sstp_port", None)
+    sstp_host = getattr(server, "sstp_host", "") or getattr(server, "hostname", "") or ip
+    ovpn_tcp = getattr(server, "openvpn_tcp", None)
+    ovpn_udp = getattr(server, "openvpn_udp", None)
+
+    pref = (preferred_protocol or "").lower().strip()
+    if pref == "all":
+        pref = ""
+
+    plan: List[str] = []
+    if pref in ("sslvp", "sstp", "openvpn"):
+        plan.append(pref)
+    for proto in ("sslvp", "sstp"):
+        if proto not in plan:
+            if proto == "sslvp" and ssl_port:
+                plan.append(proto)
+            elif proto == "sstp" and sstp_port:
+                plan.append(proto)
+    if "openvpn" not in plan and (ovpn_tcp or ovpn_udp) and (pref == "openvpn" or not plan):
+        plan.append("openvpn")
+
+    verified: List[str] = []
+    best_ms = -1
+    best_proto = ""
+    any_tcp_ok = False
+    last_err = ""
+
+    for proto in plan:
+        ok = False
+        ms = -1
+        tcp_ok = False
+        err = ""
+        if proto == "sslvp" and ssl_port:
+            ok, ms, tcp_ok, err = probe_sslvpn_handshake(ip, int(ssl_port), timeout=timeout)
+        elif proto == "sstp" and sstp_port:
+            ok, ms, tcp_ok, err = probe_sstp_handshake(ip, sstp_host, int(sstp_port), timeout=timeout)
+        elif proto == "openvpn":
+            if ovpn_tcp:
+                ok, ms, tcp_ok, err = probe_openvpn_handshake(ip, int(ovpn_tcp), is_udp=False, timeout=min(timeout, 2.5))
+            if not ok and ovpn_udp:
+                ok2, ms2, tcp_ok2, err2 = probe_openvpn_handshake(ip, int(ovpn_udp), is_udp=True, timeout=min(timeout, 2.0))
+                if ok2:
+                    ok, ms, tcp_ok, err = ok2, ms2, tcp_ok2, err2
+                elif not err:
+                    err = err2
+        else:
+            continue
+
+        if tcp_ok:
+            any_tcp_ok = True
+        if ok and ms > 0:
+            verified.append(proto)
+            if best_ms < 0 or (pref and proto == pref) or (not (pref and best_proto == pref) and ms < best_ms):
+                best_ms = ms
+                best_proto = proto
+        elif err:
+            last_err = err
+
+    if verified:
+        pretty = {"sslvp": "SSL-VPN", "sstp": "MS-SSTP", "openvpn": "OpenVPN"}
+        labels = ", ".join(pretty.get(p, p.upper()) for p in verified)
+        return {
+            "reachable": True,
+            "rtt_ms": best_ms,
+            "verified_protocols": verified,
+            "best_protocol": best_proto or verified[0],
+            "tcp_reachable": True,
+            "detail": f"Verified: {labels}",
+        }
+
+    if any_tcp_ok:
+        detail = f"Handshake blocked/failed ({last_err})" if last_err else "TCP ok, VPN handshake blocked/failed"
+    else:
+        detail = f"Offline / timed out ({last_err})" if last_err else "Offline / timed out"
+    return {
+        "reachable": False,
+        "rtt_ms": -1,
+        "verified_protocols": [],
+        "best_protocol": "",
+        "tcp_reachable": any_tcp_ok,
+        "detail": detail,
+    }
 
     return -1
 

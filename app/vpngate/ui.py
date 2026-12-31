@@ -43,7 +43,7 @@ from gi.repository import Adw, GLib, Gdk, Gio, Gtk, Pango  # noqa: E402
 
 from . import fetcher, privilege, updater              # noqa: E402
 from .backends import BACKENDS, install_backend_windows  # noqa: E402
-from .netutil import measure_server_latency           # noqa: E402
+from .netutil import measure_server_latency, probe_server_connectability  # noqa: E402
 from .config import (APP_NAME, DEFAULT_AUTO_RECONNECT, DEFAULT_AUTO_RECONNECT_DELAY,
                      DEFAULT_AUTO_RECONNECT_RETRIES, DEFAULT_CONNECT_RETRIES,
                      DEFAULT_CONNECT_TIMEOUT, DEFAULT_CONNECTIVITY_TARGETS,
@@ -613,11 +613,20 @@ def sort_servers(servers: List[VpnServer], mode: str) -> List[VpnServer]:
     if mode == "speed":
         out.sort(key=lambda s: (-s.speed_mbps, s.ping_ms or 0))
     elif mode == "real_ping":
-        out.sort(key=lambda s: (
-            s.real_ping_ms if (getattr(s, "real_ping_ms", None) is not None and s.real_ping_ms > 0) else 999999,
-            s.ping_ms or 99999,
-            -s.speed_mbps
-        ))
+        def _real_ping_key(s: VpnServer):
+            ms = getattr(s, "real_ping_ms", None)
+            verified = bool(getattr(s, "verified_protocols", None))
+            if ms is not None and ms > 0:
+                bucket = 0 if verified else 1
+                val = ms
+            elif ms is None:
+                bucket = 2
+                val = 999999
+            else:
+                bucket = 3
+                val = 999999
+            return (bucket, val, s.ping_ms or 99999, -s.speed_mbps)
+        out.sort(key=_real_ping_key)
     elif mode == "ping":
         out.sort(key=lambda s: (s.ping_ms or 99999, -s.speed_mbps))
     elif mode == "sessions_asc":
@@ -635,7 +644,17 @@ def sort_servers(servers: List[VpnServer], mode: str) -> List[VpnServer]:
     elif mode == "country":
         out.sort(key=lambda s: (s.country, s.country_code))
     else:                                              # "recommended"
-        out.sort(key=lambda s: (-s.score, -s.speed_mbps, s.ping_ms or 0))
+        def _rec_key(s: VpnServer):
+            ms = getattr(s, "real_ping_ms", None)
+            verified = bool(getattr(s, "verified_protocols", None))
+            if verified and ms is not None and ms > 0:
+                tier = 0
+            elif ms is not None and ms < 0:
+                tier = 2
+            else:
+                tier = 1
+            return (tier, -s.score, -s.speed_mbps, ms if (ms is not None and ms > 0) else (s.ping_ms or 0))
+        out.sort(key=_rec_key)
     return out
 
 
@@ -884,6 +903,11 @@ class VpnGateWindow(Adw.ApplicationWindow):
             self.settings.get("connectivity_target_states") or {}
         )
         self._known_pings: Dict[str, int] = {}
+        self._known_probes: Dict[str, dict] = {}
+        self._smart_connect_queue: List[tuple] = []
+        self._smart_connecting: bool = False
+        self._smart_probing: bool = False
+        self._last_live_resort_ts: float = 0.0
         self._last_connected_server: Optional[VpnServer] = None
         self._last_connected_protocol: Optional[Protocol] = None
         self._manual_disconnect = False
@@ -1221,6 +1245,14 @@ class VpnGateWindow(Adw.ApplicationWindow):
         self.proto_seg.set_active("all")
         self.proto_seg.connect("changed", lambda _seg, _v: self._apply_filters())
         row_bottom.append(self.proto_seg)
+        row_bottom.append(Gtk.Box(hexpand=True))
+        self.smart_connect_btn = Gtk.Button(
+            label=_("⚡ Smart Connect"),
+            tooltip_text=_("Verify top relays with real VPN handshakes and auto-connect to the fastest working server"),
+            css_classes=["flat"],
+        )
+        self.smart_connect_btn.connect("clicked", self._on_smart_connect_clicked)
+        row_bottom.append(self.smart_connect_btn)
         self.filters.append(row_bottom)
 
         return self.filters
@@ -1229,6 +1261,41 @@ class VpnGateWindow(Adw.ApplicationWindow):
         self._sort = _SORT_MODES[dropdown.get_selected()]
         self._apply_filters()
 
+    def _apply_probe_result(self, server: VpnServer, result: dict) -> None:
+        ms = int(result.get("rtt_ms", -1))
+        verified = list(result.get("verified_protocols") or [])
+        detail = str(result.get("detail") or "")
+        server.real_ping_ms = ms
+        server.verified_protocols = verified
+        server.probe_detail = detail
+        snap = {"rtt_ms": ms, "verified_protocols": verified, "detail": detail}
+        if server.ip:
+            self._known_pings[server.ip] = ms
+            self._known_probes[server.ip] = snap
+        if server.hostname:
+            self._known_pings[server.hostname] = ms
+            self._known_probes[server.hostname] = snap
+
+    def _restore_known_probe(self, server: VpnServer) -> None:
+        probes = getattr(self, "_known_probes", {})
+        snap = (probes.get(server.ip) if server.ip else None) or (
+            probes.get(server.hostname) if server.hostname else None
+        )
+        if snap:
+            if getattr(server, "real_ping_ms", None) is None:
+                server.real_ping_ms = snap.get("rtt_ms")
+            if not getattr(server, "verified_protocols", None):
+                server.verified_protocols = list(snap.get("verified_protocols") or [])
+            if not getattr(server, "probe_detail", ""):
+                server.probe_detail = str(snap.get("detail") or "")
+        elif getattr(server, "real_ping_ms", None) is None:
+            known = getattr(self, "_known_pings", {})
+            ms = (known.get(server.ip) if server.ip else None) or (
+                known.get(server.hostname) if server.hostname else None
+            )
+            if ms is not None:
+                server.real_ping_ms = ms
+
     def _update_server_row_ping(self, server: VpnServer) -> None:
         for idx, s in self._row_for.items():
             if s is server or s.ip == server.ip:
@@ -1236,48 +1303,62 @@ class VpnGateWindow(Adw.ApplicationWindow):
                 if row and hasattr(row, "_real_ping_chip"):
                     chip = row._real_ping_chip
                     ms = getattr(server, "real_ping_ms", None)
+                    verified = getattr(server, "verified_protocols", None) or []
+                    detail = getattr(server, "probe_detail", "") or ""
                     for c in ("chip-ping-ok", "chip-ping-mid", "chip-ping-slow", "chip-slate"):
                         chip.remove_css_class(c)
                     if ms is None:
                         chip.set_text("⚡ —")
-                        chip.set_tooltip_text(_("Direct delay from this PC: Not tested yet (click Ping to test)"))
+                        chip.set_tooltip_text(_("Not tested yet (click Ping to test VPN handshake & delay)"))
                         chip.add_css_class("chip-slate")
                     elif ms < 0:
-                        chip.set_text(_("⚡ Offline"))
-                        chip.set_tooltip_text(_("Direct delay from this PC: Unreachable (timed out)"))
+                        is_blocked = bool(detail) and any(
+                            k in detail.lower() for k in ("blocked", "handshake", "rejected", "ssl", "eof", "reset")
+                        )
+                        chip.set_text(_("✗ Blocked") if is_blocked else _("⚡ Offline"))
+                        chip.set_tooltip_text(detail or _("Unreachable (timed out or blocked)"))
                         chip.add_css_class("chip-ping-slow")
                     else:
-                        chip.set_text(f"⚡ {ms} ms")
-                        chip.set_tooltip_text(_("Direct delay from this PC: {ms} ms").format(ms=ms))
+                        if verified:
+                            proto_str = ", ".join(protocol_name(p) for p in verified)
+                            chip.set_text(f"✓ {ms} ms")
+                            chip.set_tooltip_text(
+                                _("Verified connectable via {protos} • Direct delay: {ms} ms").format(
+                                    protos=proto_str, ms=ms
+                                )
+                            )
+                        else:
+                            chip.set_text(f"⚡ {ms} ms")
+                            chip.set_tooltip_text(_("Direct delay from this PC: {ms} ms").format(ms=ms))
                         level = ping_level(ms)
                         chip.add_css_class("chip-ping-ok" if level == "ok" else ("chip-ping-mid" if level == "mid" else "chip-ping-slow"))
                 break
 
     def _ping_single_server(self, server: VpnServer) -> None:
         host = server.hostname or server.ip
-        self._append_log(_("[ping] Testing direct latency to {host} ({ip}) ...").format(host=host, ip=server.ip))
+        active_proto = self.proto_seg.get_active() if hasattr(self, "proto_seg") else "all"
+        probe_timeout = float(self.settings.get("probe_timeout", DEFAULT_PROBE_TIMEOUT))
+        self._append_log(_("[probe] Testing VPN handshake to {host} ({ip}) ...").format(host=host, ip=server.ip))
 
         def worker():
-            ms = measure_server_latency(server, timeout=1.0)
-            server.real_ping_ms = ms
-            if server.ip:
-                self._known_pings[server.ip] = ms
-            if server.hostname:
-                self._known_pings[server.hostname] = ms
+            result = probe_server_connectability(server, preferred_protocol=active_proto, timeout=probe_timeout)
+            self._apply_probe_result(server, result)
+            ms = result["rtt_ms"]
+            detail = result.get("detail", "")
 
             def deliver():
                 if ms >= 0:
-                    self._append_log(_("[ping] ✓ {host} ({ip}): {ms} ms direct delay").format(
-                        host=host, ip=server.ip, ms=ms))
-                    self.toast(_("{host}: {ms} ms").format(host=host, ms=ms))
+                    self._append_log(_("[probe] ✓ {host} ({ip}): {ms} ms ({detail})").format(
+                        host=host, ip=server.ip, ms=ms, detail=detail))
+                    self.toast(_("✓ {host}: {ms} ms ({detail})").format(host=host, ms=ms, detail=detail))
                 else:
-                    self._append_log(_("[ping] ✗ {host} ({ip}) is unreachable").format(
-                        host=host, ip=server.ip))
-                    self.toast(_("{host} is unreachable").format(host=host))
+                    self._append_log(_("[probe] ✗ {host} ({ip}): {detail}").format(
+                        host=host, ip=server.ip, detail=detail))
+                    self.toast(_("✗ {host}: {detail}").format(host=host, detail=detail))
                 self._update_server_row_ping(server)
                 if self.selected is server:
                     self._show_details(server)
-                if self._sort == "real_ping":
+                if self._sort in ("real_ping", "recommended"):
                     self._apply_filters()
                 return False
 
@@ -1362,7 +1443,9 @@ class VpnGateWindow(Adw.ApplicationWindow):
         self._ping_cancel = False
         self._set_ping_all_state(_("Stop Ping"), self._ping_stop_icon_name(), "vpngate-stop-symbolic.svg")
         self.ping_all_btn.add_css_class("destructive-action")
-        self._append_log(_("[ping] Testing direct delay for {count} servers (in parallel) ...").format(count=len(servers_to_ping)))
+        active_proto = self.proto_seg.get_active() if hasattr(self, "proto_seg") else "all"
+        probe_timeout = float(self.settings.get("probe_timeout", DEFAULT_PROBE_TIMEOUT))
+        self._append_log(_("[probe] Testing real VPN handshakes for {count} servers (in parallel) ...").format(count=len(servers_to_ping)))
 
         def worker():
             from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -1371,9 +1454,9 @@ class VpnGateWindow(Adw.ApplicationWindow):
             completed = 0
             total = len(servers_to_ping)
 
-            with ThreadPoolExecutor(max_workers=25) as executor:
+            with ThreadPoolExecutor(max_workers=20) as executor:
                 future_to_server = {
-                    executor.submit(measure_server_latency, s, 0.8): s
+                    executor.submit(probe_server_connectability, s, active_proto, probe_timeout): s
                     for s in servers_to_ping
                 }
                 for future in as_completed(future_to_server):
@@ -1381,24 +1464,22 @@ class VpnGateWindow(Adw.ApplicationWindow):
                         break
                     s = future_to_server[future]
                     try:
-                        ms = future.result()
+                        res = future.result()
                     except Exception:
-                        ms = -1
-                    s.real_ping_ms = ms
-                    if s.ip:
-                        self._known_pings[s.ip] = ms
-                    if s.hostname:
-                        self._known_pings[s.hostname] = ms
+                        res = {"reachable": False, "rtt_ms": -1, "verified_protocols": [], "detail": "Probe error"}
+                    self._apply_probe_result(s, res)
+                    ms = res["rtt_ms"]
+                    detail = res.get("detail", "")
                     completed += 1
                     host_str = s.hostname or s.ip
                     if ms >= 0:
                         reachable_count += 1
-                        log_line = _("[ping] [{done}/{total}] ✓ {host} ({ip}): {ms} ms direct delay").format(
-                            done=completed, total=total, host=host_str, ip=s.ip, ms=ms)
+                        log_line = _("[probe] [{done}/{total}] ✓ {host} ({ip}): {ms} ms ({detail})").format(
+                            done=completed, total=total, host=host_str, ip=s.ip, ms=ms, detail=detail)
                     else:
                         unreachable_count += 1
-                        log_line = _("[ping] [{done}/{total}] ✗ {host} ({ip}): unreachable / timed out").format(
-                            done=completed, total=total, host=host_str, ip=s.ip)
+                        log_line = _("[probe] [{done}/{total}] ✗ {host} ({ip}): {detail}").format(
+                            done=completed, total=total, host=host_str, ip=s.ip, detail=detail)
 
                     def update_one(srv=s, c=completed, line=log_line):
                         self._append_log(line)
@@ -1407,6 +1488,10 @@ class VpnGateWindow(Adw.ApplicationWindow):
                         self._update_server_row_ping(srv)
                         if self.selected is srv:
                             self._show_details(srv)
+                        now = time.monotonic()
+                        if self._sort in ("real_ping", "recommended") and (now - getattr(self, "_last_live_resort_ts", 0.0) >= 0.6):
+                            self._last_live_resort_ts = now
+                            self._apply_filters()
                         return False
                     GLib.idle_add(update_one)
 
@@ -1418,18 +1503,18 @@ class VpnGateWindow(Adw.ApplicationWindow):
                 self.ping_all_btn.remove_css_class("destructive-action")
                 self.ping_all_btn.set_sensitive(True)
                 if stopped:
-                    msg = _("[ping] Latency testing stopped by user ({done}/{total} tested: {ok} reachable, {bad} unreachable)").format(
+                    msg = _("[probe] Handshake testing stopped ({done}/{total} tested: {ok} verified, {bad} failed)").format(
                         done=completed, total=total, ok=reachable_count, bad=unreachable_count)
                     self._append_log(msg)
-                    self.toast(_("Ping stopped ({ok} reachable, {bad} unreachable)").format(
+                    self.toast(_("Probe stopped ({ok} verified, {bad} failed)").format(
                         ok=reachable_count, bad=unreachable_count))
                 else:
-                    msg = _("[ping] Completed: {ok} reachable, {bad} unreachable").format(
+                    msg = _("[probe] Completed: {ok} verified connectable, {bad} blocked/offline").format(
                         ok=reachable_count, bad=unreachable_count)
                     self._append_log(msg)
-                    self.toast(_("Ping completed: {ok} reachable, {bad} unreachable").format(
+                    self.toast(_("Verified {ok} connectable servers ({bad} blocked/offline)").format(
                         ok=reachable_count, bad=unreachable_count))
-                if self._sort == "real_ping":
+                if self._sort in ("real_ping", "recommended"):
                     self._apply_filters()
                 return False
 
@@ -2006,13 +2091,13 @@ class VpnGateWindow(Adw.ApplicationWindow):
         right.append(speed_box)
 
         ping_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, halign=Gtk.Align.END)
+        self._restore_known_probe(server)
         row_real_ms = getattr(server, "real_ping_ms", None)
-        if row_real_ms is None:
-            known = getattr(self, "_known_pings", {})
-            row_real_ms = (known.get(server.ip) if server.ip else None) or (known.get(server.hostname) if server.hostname else None)
-            if row_real_ms is not None:
-                server.real_ping_ms = row_real_ms
-        real_c = real_ping_chip(row_real_ms)
+        real_c = real_ping_chip(
+            row_real_ms,
+            verified_protocols=getattr(server, "verified_protocols", None),
+            probe_detail=getattr(server, "probe_detail", ""),
+        )
         row._real_ping_chip = real_c
         ping_box.append(real_c)
 
@@ -2049,16 +2134,17 @@ class VpnGateWindow(Adw.ApplicationWindow):
         host = server.hostname or server.ip
         self.details_host.set_text("{}\nIP {}\nISP {}".format(
             host, server.ip or "—", server.isp_hostname or "—"))
+        self._restore_known_probe(server)
         real_ms = getattr(server, "real_ping_ms", None)
-        if real_ms is None:
-            known = getattr(self, "_known_pings", {})
-            real_ms = (known.get(server.ip) if server.ip else None) or (known.get(server.hostname) if server.hostname else None)
-            if real_ms is not None:
-                server.real_ping_ms = real_ms
+        verified = getattr(server, "verified_protocols", None) or []
+        probe_detail = getattr(server, "probe_detail", "") or ""
         if real_ms is None:
             real_ping_str = _("Not tested yet (click Ping)")
         elif real_ms < 0:
-            real_ping_str = _("Offline (unreachable)")
+            real_ping_str = probe_detail or _("Offline (unreachable)")
+        elif verified:
+            protos_txt = ", ".join(protocol_name(p) for p in verified)
+            real_ping_str = f"✓ {real_ms} ms ({protos_txt})"
         else:
             real_ping_str = f"{real_ms} ms"
 
@@ -2150,10 +2236,23 @@ class VpnGateWindow(Adw.ApplicationWindow):
             return
         server = self.selected or self.recommended
         hostname = server.hostname or server.ip
-        try:
-            protocol = Protocol(self._protocol_choice.get(hostname, DEFAULT_PROTOCOL))
-        except ValueError:
-            protocol = Protocol.SSLVP
+        verified = getattr(server, "verified_protocols", None) or []
+        if hostname in self._protocol_choice:
+            try:
+                protocol = Protocol(self._protocol_choice[hostname])
+            except ValueError:
+                protocol = Protocol.SSLVP
+        elif verified:
+            chosen_code = DEFAULT_PROTOCOL if DEFAULT_PROTOCOL in verified else verified[0]
+            try:
+                protocol = Protocol(chosen_code)
+            except ValueError:
+                protocol = Protocol.SSLVP
+        else:
+            try:
+                protocol = Protocol(DEFAULT_PROTOCOL)
+            except ValueError:
+                protocol = Protocol.SSLVP
         if not server.supports(protocol):
             if server.protocols:
                 protocol = server.protocols[0]
@@ -2167,12 +2266,171 @@ class VpnGateWindow(Adw.ApplicationWindow):
     def _on_quick_connect(self, _button, server: VpnServer) -> None:
         if not self._can_connect():
             return
-        target_proto = Protocol.SSLVP if server.supports(Protocol.SSLVP) else (
-            server.protocols[0] if server.protocols else Protocol.SSLVP
-        )
+        verified = getattr(server, "verified_protocols", None) or []
+        if verified:
+            chosen_code = DEFAULT_PROTOCOL if DEFAULT_PROTOCOL in verified else verified[0]
+            try:
+                target_proto = Protocol(chosen_code)
+            except ValueError:
+                target_proto = Protocol.SSLVP
+        else:
+            target_proto = Protocol.SSLVP if server.supports(Protocol.SSLVP) else (
+                server.protocols[0] if server.protocols else Protocol.SSLVP
+            )
         self._auto_reconnecting = False
         self._auto_reconnect_attempt = 0
         self._connect(server, target_proto)
+
+    def _set_smart_btn_active(self, active: bool, label: Optional[str] = None) -> None:
+        btn = getattr(self, "smart_connect_btn", None)
+        if btn is None:
+            return
+        if active:
+            btn.set_label(label or _("Stop Smart"))
+            btn.add_css_class("destructive-action")
+        else:
+            btn.set_label(_("⚡ Smart Connect"))
+            btn.remove_css_class("destructive-action")
+
+    def _cancel_smart_connect(self) -> None:
+        self._smart_probing = False
+        self._smart_connecting = False
+        self._smart_connect_queue.clear()
+        self._set_smart_btn_active(False)
+
+    def _advance_smart_connect(self) -> bool:
+        if not getattr(self, "_smart_connecting", False):
+            return False
+        while self._smart_connect_queue:
+            server, proto = self._smart_connect_queue.pop(0)
+            if not server.supports(proto):
+                continue
+            self.selected = server
+            self._show_details(server)
+            remaining = len(self._smart_connect_queue)
+            self._append_log(
+                _("[smart] Trying verified relay {host} ({ip}) via {proto} ({rem} backup(s) left) ...").format(
+                    host=server.hostname or server.ip,
+                    ip=server.ip,
+                    proto=proto.label,
+                    rem=remaining,
+                )
+            )
+            self._set_smart_btn_active(True, _("Stop Smart"))
+            self._connect(server, proto)
+            return False
+        self._cancel_smart_connect()
+        self._append_log(_("[smart] All verified candidate relays were tried without connecting."))
+        self.toast(_("Smart Connect could not establish a tunnel"))
+        return False
+
+    def _on_smart_connect_clicked(self, *_args) -> None:
+        if getattr(self, "_smart_probing", False) or getattr(self, "_smart_connecting", False):
+            self._cancel_smart_connect()
+            if self.state in ("connecting", "authorizing"):
+                self._abort_connect()
+            self._append_log(_("[smart] Smart Connect cancelled by user."))
+            return
+
+        if self.state == "connected":
+            self.toast(_("Already connected"))
+            return
+        if self.state in ("connecting", "authorizing"):
+            self.toast(_("A connection attempt is already in progress"))
+            return
+
+        visible = [self._row_for[i] for i in sorted(self._row_for)] if getattr(self, "_row_for", None) else []
+        candidates = visible or list(self.servers)
+        if not candidates:
+            self.toast(_("No servers available — refresh the list first"))
+            return
+
+        active_proto = self.proto_seg.get_active() if hasattr(self, "proto_seg") else "all"
+
+        def _pick_proto(srv: VpnServer) -> Optional[Protocol]:
+            ver = getattr(srv, "verified_protocols", None) or []
+            if active_proto != "all" and active_proto in ver:
+                return Protocol(active_proto)
+            if DEFAULT_PROTOCOL in ver:
+                return Protocol(DEFAULT_PROTOCOL)
+            if ver:
+                return Protocol(ver[0])
+            return None
+
+        already_verified = [
+            s for s in candidates
+            if getattr(s, "verified_protocols", None) and (getattr(s, "real_ping_ms", None) or -1) > 0
+        ]
+        if already_verified:
+            already_verified.sort(key=lambda s: (s.real_ping_ms or 99999, -s.score))
+            queue = []
+            for s in already_verified[:5]:
+                p = _pick_proto(s)
+                if p is not None:
+                    queue.append((s, p))
+            if queue:
+                self._smart_connect_queue = queue
+                self._smart_connecting = True
+                self._advance_smart_connect()
+                return
+
+        # No verified servers yet: probe top 15 candidates in parallel first
+        pool = sort_servers(candidates, "recommended")[:15]
+        probe_timeout = float(self.settings.get("probe_timeout", DEFAULT_PROBE_TIMEOUT))
+        self._smart_probing = True
+        self._set_smart_btn_active(True, _("Probing..."))
+        self._append_log(_("[smart] Probing top {n} relays for live VPN handshakes ...").format(n=len(pool)))
+
+        def probe_worker():
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+            verified_hits: List[VpnServer] = []
+            with ThreadPoolExecutor(max_workers=15) as executor:
+                fmap = {
+                    executor.submit(probe_server_connectability, s, active_proto, probe_timeout): s
+                    for s in pool
+                }
+                for fut in as_completed(fmap):
+                    if not getattr(self, "_smart_probing", False):
+                        break
+                    srv = fmap[fut]
+                    try:
+                        res = fut.result()
+                    except Exception:
+                        res = {"reachable": False, "rtt_ms": -1, "verified_protocols": [], "detail": "Probe error"}
+                    self._apply_probe_result(srv, res)
+                    if res.get("reachable") and res.get("verified_protocols"):
+                        verified_hits.append(srv)
+                    GLib.idle_add(self._update_server_row_ping, srv)
+
+            def finish_probe():
+                if not getattr(self, "_smart_probing", False):
+                    return False
+                self._smart_probing = False
+                if self._sort in ("real_ping", "recommended"):
+                    self._apply_filters()
+                if not verified_hits:
+                    self._cancel_smart_connect()
+                    self._append_log(_("[smart] No relays passed the VPN handshake probe."))
+                    self.toast(_("No reachable relays found in top candidates"))
+                    return False
+                verified_hits.sort(key=lambda s: (s.real_ping_ms or 99999, -s.score))
+                queue = []
+                for s in verified_hits[:5]:
+                    p = _pick_proto(s)
+                    if p is not None:
+                        queue.append((s, p))
+                if not queue:
+                    self._cancel_smart_connect()
+                    return False
+                self._smart_connect_queue = queue
+                self._smart_connecting = True
+                self._append_log(_("[smart] Found {n} verified relay(s); connecting to fastest ...").format(n=len(queue)))
+                self._advance_smart_connect()
+                return False
+
+            GLib.idle_add(finish_probe)
+
+        threading.Thread(target=probe_worker, daemon=True).start()
 
     def act_connect_quick(self) -> None:
         """Connect via selection/recommended; disconnect when connected."""
@@ -2632,6 +2890,7 @@ class VpnGateWindow(Adw.ApplicationWindow):
             self._cancel_auto_reconnect()
             self._auto_reconnecting = False
             self._tunnel_dropped_from_connected = False
+            self._cancel_smart_connect()
             self.state = "connected"
             self.hero_ring.set_mode("connected")
             self.hero_title.set_label(_("Protected"))
@@ -2697,6 +2956,10 @@ class VpnGateWindow(Adw.ApplicationWindow):
                     else:
                         msg = _("VPN connection dropped! Your traffic is no longer protected.")
                     self.notify_system(_("VPN Disconnected"), msg, level="alarm")
+            if stopped or manual:
+                self._cancel_smart_connect()
+            elif getattr(self, "_smart_connecting", False) and self._smart_connect_queue:
+                GLib.idle_add(self._advance_smart_connect)
             if (was_connected or getattr(self, "_auto_reconnecting", False)) and not stopped and not manual and bool(self.settings.get("auto_reconnect", DEFAULT_AUTO_RECONNECT)):
                 self._schedule_auto_reconnect()
             else:
